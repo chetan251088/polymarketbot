@@ -83,6 +83,8 @@ export type FeedId =
   | 'binance'
   | 'coinbase'
   | 'bybit'
+  | 'okx'
+  | 'kraken'
   | 'binance_perp'
   | 'polymarket_gamma'
   | 'polymarket_clob'
@@ -105,6 +107,11 @@ export interface AggregatedBtcState {
   emaSlow: number;
   velocityPerSec: number;
   acceleration: number;
+  impulse250msUsd: number;        // Sub-second 250ms spot impulse ($)
+  impulse1sUsd: number;           // 1-second spot impulse ($)
+  leadQuorumDirection: -1 | 0 | 1;// Consensus direction across live spot exchanges in last 500ms
+  leadQuorumCount: number;        // Number of venues confirming leadQuorumDirection (0..5)
+  fastestVenue: string;           // Lowest-latency venue reporting in current window
   direction: -1 | 0 | 1;
   confidence: number;
   feedSpreadBps: number;
@@ -769,6 +776,59 @@ export interface LearningSystemState {
   reports: LearningCycleReport[];
 }
 
+// --- BTC 5m Microsecond Arbitrage, Dynamic Fraction-of-Second Reversal & Headless Agent ---
+
+export interface MicroArbConfig {
+  enabled: boolean;
+  dynamicFlipEnabled: boolean;       // Enable sub-second YES <-> NO dynamic position reversal
+  minVenueQuorum: number;            // Minimum independent exchanges confirming direction (2..5)
+  minMicroEdgePct: number;           // Minimum stale-CLOB lag edge to snipe IOC (e.g. 0.011 = 1.1%)
+  entryCooldownMs: number;           // Sub-second entry cooldown in ms (e.g. 650ms)
+  minFlipIntervalMs: number;         // Anti-whipsaw floor between flips in ms (e.g. 550ms)
+  flipImpulseUsd: number;            // 250ms/1s adverse impulse ($) to trigger instant flip
+  flipProbShiftPct: number;          // Fair-prob shift against open side to trigger flip (e.g. 0.055)
+  maxFlipsPerWindow: number;         // Max reversals allowed inside a single 5m window (1..8)
+  maxSizeUsd: number;                // Max IOC micro-arb size per 5m leg
+}
+
+export interface MicroFlipEvent {
+  id: string;
+  timestamp: number;
+  marketId: string;
+  fromSide: 'YES' | 'NO';
+  toSide: 'YES' | 'NO';
+  trigger: 'STRIKE_CROSS' | 'QUORUM_SNAP' | 'PERP_CVD_FLIP' | 'AGENT_OVERRIDE';
+  flipLatencyUs: number;
+  closedPnlUsd: number;
+  oldExitPrice: number;
+  newEntryPrice: number;
+  quorumCount: number;
+  impulse250msUsd: number;
+  btcSpot: number;
+  priceToBeat: number;
+  detail: string;
+}
+
+export interface MicroArbTelemetry {
+  config: MicroArbConfig;
+  headlessMode: boolean;
+  agentAuthRequired: boolean;
+  decisionLatencyUs: number;
+  lastDecisionAt: number | null;
+  liveBias: 'UP' | 'DOWN' | 'FLAT';
+  liveEdgeBps: number;
+  fairUpProb: number;
+  quorumCount: number;
+  quorumDirection: -1 | 0 | 1;
+  impulse250msUsd: number;
+  impulse1sUsd: number;
+  flipsThisWindow: number;
+  totalMicroEntries: number;
+  totalDynamicFlips: number;
+  avgFlipLatencyUs: number;
+  recentFlips: MicroFlipEvent[];
+}
+
 export interface EngineSnapshot {
   engine: EngineRuntimeState;
   btc: AggregatedBtcState;
@@ -781,6 +841,7 @@ export interface EngineSnapshot {
   pendingMakerOrders: PendingMakerOrder[];
   routerConfig: SmartOrderRouterConfig;
   executionQuality: ExecutionQualityMetrics;
+  microArb: MicroArbTelemetry;
   traces: DecisionTrace[];
   protections: ProtectionRulesConfig;
   locks: ProtectionLock[];

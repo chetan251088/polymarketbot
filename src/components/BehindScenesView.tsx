@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { Layers, Search, ShieldCheck, Zap } from 'lucide-react';
+import { ArrowLeftRight, Layers, Search, ShieldCheck, Terminal, Zap } from 'lucide-react';
 import type {
   DecisionTrace,
   EngineSnapshot,
+  MicroArbConfig,
   SmartOrderRouterConfig,
 } from '../shared/types.ts';
 
@@ -11,6 +12,12 @@ interface BehindScenesViewProps {
   onInspectTrace: (trace: DecisionTrace) => void;
   onInjectCatalyst: (headline: string, sentiment: 'bullish' | 'bearish') => Promise<void>;
   onUpdateRouterConfig: (patch: Partial<SmartOrderRouterConfig>) => Promise<unknown>;
+  onUpdateMicroArbConfig: (patch: Partial<MicroArbConfig>) => Promise<unknown>;
+  onTriggerFlip5m: (payload?: {
+    targetSide?: 'YES' | 'NO';
+    sizeUsd?: number;
+    reason?: string;
+  }) => Promise<unknown>;
 }
 
 function safeNum(v: number | null | undefined, fallback = 0): number {
@@ -26,12 +33,15 @@ export function BehindScenesView({
   onInspectTrace,
   onInjectCatalyst,
   onUpdateRouterConfig,
+  onUpdateMicroArbConfig,
+  onTriggerFlip5m,
 }: BehindScenesViewProps) {
   const [bookMarketId, setBookMarketId] = useState<string>('pm-btc-5m-updown');
   const [auditQuery, setAuditQuery] = useState('');
   const [catalystText, setCatalystText] = useState('');
   const [catalystSentiment, setCatalystSentiment] = useState<'bullish' | 'bearish'>('bullish');
   const [injecting, setInjecting] = useState(false);
+  const [flipping, setFlipping] = useState(false);
 
   const selectedMarket =
     snapshot.markets.find((m) => m.id === bookMarketId) ?? snapshot.markets[0];
@@ -357,6 +367,230 @@ export function BehindScenesView({
             </div>
           )}
         </div>
+      </section>
+
+      {/* Stage 1.5: BTC 5m Microsecond Arb, Dynamic Sub-Second Flip & Headless Hermes Agent Plane */}
+      <section className="bg-[#090B0E] divide-y divide-[#1E2530]">
+        <div className="px-5 py-3 bg-[#0F1318] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <ArrowLeftRight className="w-4 h-4 text-[#22D3EE]" />
+            <h2 className="text-xs font-medium text-[#F1F5F9]">
+              Stage 1.5 · BTC 5m Microsecond Arbitrage, Dynamic Sub-Second Flip &amp; Headless Hermes Plane
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <label className="flex items-center gap-1.5 text-[#F1F5F9] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={snapshot.microArb.config.enabled}
+                onChange={(e) => void onUpdateMicroArbConfig({ enabled: e.target.checked })}
+                className="accent-[#22D3EE]"
+              />
+              5m Micro-Arb
+            </label>
+
+            <label className="flex items-center gap-1.5 text-[#10B981] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={snapshot.microArb.config.dynamicFlipEnabled}
+                onChange={(e) =>
+                  void onUpdateMicroArbConfig({ dynamicFlipEnabled: e.target.checked })
+                }
+                className="accent-[#10B981]"
+              />
+              Auto Dynamic Flip
+            </label>
+
+            <div className="flex items-center gap-1.5 text-[11px] text-[#94A3B8]">
+              <span>Quorum</span>
+              <select
+                aria-label="Minimum exchange quorum"
+                value={snapshot.microArb.config.minVenueQuorum}
+                onChange={(e) =>
+                  void onUpdateMicroArbConfig({ minVenueQuorum: Number(e.target.value) })
+                }
+                className="bg-[#090B0E] border border-[#1E2530] px-1.5 py-0.5 text-xs font-mono text-[#F1F5F9] focus:border-[#22D3EE] focus:outline-none"
+              >
+                <option value={2}>2 / 5</option>
+                <option value={3}>3 / 5</option>
+                <option value={4}>4 / 5</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-[11px] text-[#94A3B8]">
+              <span>Flip Floor</span>
+              <select
+                aria-label="Minimum flip interval ms"
+                value={snapshot.microArb.config.minFlipIntervalMs}
+                onChange={(e) =>
+                  void onUpdateMicroArbConfig({ minFlipIntervalMs: Number(e.target.value) })
+                }
+                className="bg-[#090B0E] border border-[#1E2530] px-1.5 py-0.5 text-xs font-mono text-[#F1F5F9] focus:border-[#22D3EE] focus:outline-none"
+              >
+                <option value={300}>300ms</option>
+                <option value={550}>550ms</option>
+                <option value={900}>900ms</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-[11px] text-[#94A3B8]">
+              <span>Impulse</span>
+              <select
+                aria-label="Flip impulse threshold USD"
+                value={snapshot.microArb.config.flipImpulseUsd}
+                onChange={(e) =>
+                  void onUpdateMicroArbConfig({ flipImpulseUsd: Number(e.target.value) })
+                }
+                className="bg-[#090B0E] border border-[#1E2530] px-1.5 py-0.5 text-xs font-mono text-[#F1F5F9] focus:border-[#22D3EE] focus:outline-none"
+              >
+                <option value={10}>$10</option>
+                <option value={16}>$16</option>
+                <option value={25}>$25</option>
+              </select>
+            </div>
+
+            <button
+              type="button"
+              disabled={flipping}
+              onClick={() => {
+                setFlipping(true);
+                void onTriggerFlip5m({ reason: 'Dashboard Atomic 5m Reversal' }).finally(() =>
+                  setFlipping(false),
+                );
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono border border-[#22D3EE]/70 bg-[#22D3EE]/15 text-[#22D3EE] hover:bg-[#22D3EE]/25 disabled:opacity-40"
+            >
+              <ArrowLeftRight className="w-3 h-3" />
+              {flipping ? 'Flipping...' : 'Atomic Flip 5m'}
+            </button>
+          </div>
+        </div>
+
+        {/* 5-Column Sub-Second Telemetry Strip */}
+        <div className="grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 divide-x divide-[#1E2530] bg-[#0F1318]/60 text-xs tabular">
+          <div className="px-4 py-3">
+            <div className="text-[10px] uppercase tracking-wider text-[#64748B]">
+              5-Venue Quorum ({snapshot.btc.sourcesActive} Live)
+            </div>
+            <div
+              className={`mt-1 font-mono text-sm font-semibold ${
+                snapshot.microArb.quorumDirection > 0
+                  ? 'text-[#10B981]'
+                  : snapshot.microArb.quorumDirection < 0
+                    ? 'text-[#EF4444]'
+                    : 'text-[#94A3B8]'
+              }`}
+            >
+              {snapshot.microArb.quorumCount}/5{' '}
+              {snapshot.microArb.quorumDirection > 0
+                ? 'UP'
+                : snapshot.microArb.quorumDirection < 0
+                  ? 'DOWN'
+                  : 'NEUTRAL'}
+            </div>
+            <div className="text-[11px] text-[#94A3B8] mt-0.5">
+              Fastest: {snapshot.btc.fastestVenue} · Dec {snapshot.microArb.decisionLatencyUs}µs
+            </div>
+          </div>
+
+          <div className="px-4 py-3">
+            <div className="text-[10px] uppercase tracking-wider text-[#64748B]">
+              250ms / 1s Impulse
+            </div>
+            <div className="mt-1 font-mono text-sm font-semibold text-[#F1F5F9]">
+              {snapshot.microArb.impulse250msUsd >= 0 ? '+' : ''}$
+              {safeFmt(snapshot.microArb.impulse250msUsd, 1, '0.0')} /{' '}
+              {snapshot.microArb.impulse1sUsd >= 0 ? '+' : ''}$
+              {safeFmt(snapshot.microArb.impulse1sUsd, 1, '0.0')}
+            </div>
+            <div className="text-[11px] text-[#94A3B8] mt-0.5">
+              Zero-alloc Float64 ring lookback
+            </div>
+          </div>
+
+          <div className="px-4 py-3">
+            <div className="text-[10px] uppercase tracking-wider text-[#64748B]">
+              5m Fair UP &amp; Lag Edge
+            </div>
+            <div className="mt-1 font-mono text-sm font-semibold text-[#22D3EE]">
+              {safeFmt(snapshot.microArb.fairUpProb * 100, 1, '50.0')}% ({snapshot.microArb.liveBias})
+            </div>
+            <div className="text-[11px] text-[#94A3B8] mt-0.5">
+              Stale CLOB lag: +{snapshot.microArb.liveEdgeBps} bps
+            </div>
+          </div>
+
+          <div className="px-4 py-3">
+            <div className="text-[10px] uppercase tracking-wider text-[#64748B]">
+              Dynamic Reversals (Flips)
+            </div>
+            <div className="mt-1 font-mono text-sm font-semibold text-[#F59E0B]">
+              {snapshot.microArb.totalDynamicFlips} Flips ({snapshot.microArb.avgFlipLatencyUs}µs avg)
+            </div>
+            <div className="text-[11px] text-[#94A3B8] mt-0.5">
+              Window {snapshot.microArb.flipsThisWindow}/{snapshot.microArb.config.maxFlipsPerWindow}{' '}
+              · {snapshot.microArb.totalMicroEntries} IOC entries
+            </div>
+          </div>
+
+          <div className="px-4 py-3">
+            <div className="text-[10px] uppercase tracking-wider text-[#64748B] flex items-center gap-1">
+              <Terminal className="w-3 h-3 text-[#10B981]" />
+              Hermes Headless API
+            </div>
+            <div className="mt-1 font-mono text-xs font-semibold text-[#10B981]">
+              /api/agent/pulse · /exec
+            </div>
+            <div className="text-[11px] text-[#94A3B8] mt-0.5 font-mono">
+              npm run headless · {snapshot.microArb.agentAuthRequired ? 'Bearer Auth' : 'Local Mode'}
+            </div>
+          </div>
+        </div>
+
+        {/* Recent Atomic Dynamic Reversals Tape */}
+        {snapshot.microArb.recentFlips.length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs border-collapse tabular">
+              <thead>
+                <tr className="border-b border-[#1E2530] text-[#64748B] text-left bg-[#0F1318]/40">
+                  <th className="py-1.5 px-5 font-medium">Flip Direction</th>
+                  <th className="py-1.5 px-3 font-medium">Trigger</th>
+                  <th className="py-1.5 px-3 font-medium text-right">Latency</th>
+                  <th className="py-1.5 px-3 font-medium text-right">Exit / New Entry</th>
+                  <th className="py-1.5 px-3 font-medium text-right">Closed Leg P&amp;L</th>
+                  <th className="py-1.5 px-5 font-medium text-right">Quorum / Time</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#1E2530]">
+                {snapshot.microArb.recentFlips.slice(0, 5).map((fl) => (
+                  <tr key={fl.id} className="hover:bg-[#0F1318]/60">
+                    <td className="py-1.5 px-5 font-mono font-medium text-[#22D3EE]">
+                      {fl.fromSide} -&gt; {fl.toSide}
+                    </td>
+                    <td className="py-1.5 px-3 font-mono text-[#F59E0B]">{fl.trigger}</td>
+                    <td className="py-1.5 px-3 text-right font-mono text-[#10B981]">
+                      {fl.flipLatencyUs}µs
+                    </td>
+                    <td className="py-1.5 px-3 text-right font-mono text-[#94A3B8]">
+                      ${safeFmt(fl.oldExitPrice, 3)} / ${safeFmt(fl.newEntryPrice, 3)}
+                    </td>
+                    <td
+                      className={`py-1.5 px-3 text-right font-mono ${
+                        fl.closedPnlUsd >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'
+                      }`}
+                    >
+                      {fl.closedPnlUsd >= 0 ? '+' : '-'}${Math.abs(fl.closedPnlUsd).toFixed(2)}
+                    </td>
+                    <td className="py-1.5 px-5 text-right font-mono text-[11px] text-[#94A3B8]">
+                      {fl.quorumCount}/5 · {new Date(fl.timestamp).toLocaleTimeString([], { hour12: false })}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       {/* Stage 2.5: Maker-First Smart Order Router & Execution Quality Attribution */}

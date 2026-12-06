@@ -58,6 +58,8 @@ export default function App() {
     saveJournalNote,
     updateRouterConfig,
     flushPersistence,
+    updateMicroArbConfig,
+    triggerFlip5m,
   } = useEngineStream();
 
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
@@ -234,6 +236,8 @@ export default function App() {
                 onInspectTrace={handleInspectTrace}
                 onInjectCatalyst={injectCatalyst}
                 onUpdateRouterConfig={updateRouterConfig}
+                onUpdateMicroArbConfig={updateMicroArbConfig}
+                onTriggerFlip5m={triggerFlip5m}
               />
             )}
             {activeTab === 'risk' && (

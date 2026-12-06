@@ -5,11 +5,16 @@ const RING_CAPACITY = 600;
 const WINDOW_5M_SEC = 300;
 const WINDOW_15M_SEC = 900;
 
+type SpotVenueId = 'binance' | 'coinbase' | 'bybit' | 'okx' | 'kraken';
+
 interface SourceRuntime {
   id: FeedId;
   label: string;
   status: 'live' | 'reconnecting' | 'synthetic_fallback';
   lastPrice: number | null;
+  prevPrice: number | null;
+  lastDelta: number;
+  lastDeltaTs: number;
   latencyMs: number;
   tickCountWindow: number;
   ticksPerSec: number;
@@ -54,12 +59,15 @@ export class PriceAggregator {
   private referencePrice5m = 0;
   private referencePrice15m = 0;
 
-  private sources: Record<'binance' | 'coinbase' | 'bybit', SourceRuntime> = {
+  private sources: Record<SpotVenueId, SourceRuntime> = {
     binance: {
       id: 'binance',
       label: 'Binance BTC/USDT',
       status: 'reconnecting',
       lastPrice: null,
+      prevPrice: null,
+      lastDelta: 0,
+      lastDeltaTs: 0,
       latencyMs: 0,
       tickCountWindow: 0,
       ticksPerSec: 0,
@@ -71,6 +79,9 @@ export class PriceAggregator {
       label: 'Coinbase BTC/USD',
       status: 'reconnecting',
       lastPrice: null,
+      prevPrice: null,
+      lastDelta: 0,
+      lastDeltaTs: 0,
       latencyMs: 0,
       tickCountWindow: 0,
       ticksPerSec: 0,
@@ -82,15 +93,46 @@ export class PriceAggregator {
       label: 'Bybit BTC/USDT',
       status: 'reconnecting',
       lastPrice: null,
+      prevPrice: null,
+      lastDelta: 0,
+      lastDeltaTs: 0,
       latencyMs: 0,
       tickCountWindow: 0,
       ticksPerSec: 0,
       lastUpdateTs: 0,
       detail: 'Connecting wss://stream.bybit.com/v5/public/spot',
     },
+    okx: {
+      id: 'okx',
+      label: 'OKX BTC/USDT',
+      status: 'reconnecting',
+      lastPrice: null,
+      prevPrice: null,
+      lastDelta: 0,
+      lastDeltaTs: 0,
+      latencyMs: 0,
+      tickCountWindow: 0,
+      ticksPerSec: 0,
+      lastUpdateTs: 0,
+      detail: 'Connecting wss://ws.okx.com:8443/ws/public',
+    },
+    kraken: {
+      id: 'kraken',
+      label: 'Kraken BTC/USD',
+      status: 'reconnecting',
+      lastPrice: null,
+      prevPrice: null,
+      lastDelta: 0,
+      lastDeltaTs: 0,
+      latencyMs: 0,
+      tickCountWindow: 0,
+      ticksPerSec: 0,
+      lastUpdateTs: 0,
+      detail: 'Connecting wss://ws.kraken.com/v2',
+    },
   };
 
-  private sockets: Partial<Record<'binance' | 'coinbase' | 'bybit', WebSocket>> = {};
+  private sockets: Partial<Record<SpotVenueId, WebSocket>> = {};
   private timers: NodeJS.Timeout[] = [];
   private running = false;
   private hasReceivedLiveTick = false;
@@ -103,6 +145,11 @@ export class PriceAggregator {
     emaSlow: 97420.0,
     velocityPerSec: 0,
     acceleration: 0,
+    impulse250msUsd: 0,
+    impulse1sUsd: 0,
+    leadQuorumDirection: 0,
+    leadQuorumCount: 0,
+    fastestVenue: 'binance',
     direction: 0,
     confidence: 0,
     feedSpreadBps: 0,
@@ -156,11 +203,13 @@ export class PriceAggregator {
     this.running = true;
     this.startedAt = Date.now();
 
-    // Seed initial live price over HTTPS REST in parallel with WS connections
+    // Seed initial live price over HTTPS REST in parallel with 5 independent spot WS connections
     void this.fetchRestAnchor();
     this.connectBinance();
     this.connectCoinbase();
     this.connectBybit();
+    this.connectOkx();
+    this.connectKraken();
 
     // Calculate ticks/sec every second and refresh REST fallback if all WS blocked
     const metricsTimer = setInterval(() => {
@@ -392,7 +441,106 @@ export class PriceAggregator {
     }
   }
 
-  private scheduleReconnect(id: 'binance' | 'coinbase' | 'bybit', fn: () => void): void {
+  private connectOkx(): void {
+    if (!this.running) return;
+    try {
+      const ws = new WebSocket('wss://ws.okx.com:8443/ws/public', {
+        handshakeTimeout: 5000,
+      });
+      this.sockets.okx = ws;
+
+      ws.on('open', () => {
+        ws.send(
+          JSON.stringify({
+            op: 'subscribe',
+            args: [{ channel: 'trades', instId: 'BTC-USDT' }],
+          }),
+        );
+        this.sources.okx.status = 'live';
+        this.sources.okx.detail = 'Live OKX V5 trades WS';
+      });
+
+      ws.on('message', (raw: WebSocket.RawData) => {
+        try {
+          const text = raw.toString();
+          if (text === 'pong') return;
+          const msg = JSON.parse(text) as {
+            data?: Array<{ px?: string; ts?: string }>;
+          };
+          const trade = msg.data?.[0];
+          if (!trade?.px) return;
+          const price = Number(trade.px);
+          if (!Number.isFinite(price) || price <= 0) return;
+          const now = Date.now();
+          const exTs = trade.ts ? Number(trade.ts) : now - 16;
+          const lat = Number.isFinite(exTs) ? Math.max(1, Math.min(2500, now - exTs)) : 16;
+          this.sources.okx.status = 'live';
+          this.sources.okx.detail = 'Live OKX V5 trades WS';
+          this.ingestTick('okx', price, now, lat, false);
+        } catch {
+          // ignore malformed tick
+        }
+      });
+
+      ws.on('close', () => this.scheduleReconnect('okx', () => this.connectOkx()));
+      ws.on('error', () => {
+        ws.terminate();
+      });
+    } catch {
+      this.scheduleReconnect('okx', () => this.connectOkx());
+    }
+  }
+
+  private connectKraken(): void {
+    if (!this.running) return;
+    try {
+      const ws = new WebSocket('wss://ws.kraken.com/v2', {
+        handshakeTimeout: 5000,
+      });
+      this.sockets.kraken = ws;
+
+      ws.on('open', () => {
+        ws.send(
+          JSON.stringify({
+            method: 'subscribe',
+            params: { channel: 'trade', symbol: ['BTC/USD'] },
+          }),
+        );
+        this.sources.kraken.status = 'live';
+        this.sources.kraken.detail = 'Live Kraken V2 trade WS';
+      });
+
+      ws.on('message', (raw: WebSocket.RawData) => {
+        try {
+          const msg = JSON.parse(raw.toString()) as {
+            channel?: string;
+            data?: Array<{ price?: number; timestamp?: string }>;
+          };
+          if (msg.channel !== 'trade') return;
+          const trade = msg.data?.[msg.data.length - 1];
+          const price = Number(trade?.price);
+          if (!Number.isFinite(price) || price <= 0) return;
+          const now = Date.now();
+          const exTs = trade?.timestamp ? Date.parse(trade.timestamp) : now - 24;
+          const lat = Number.isFinite(exTs) ? Math.max(1, Math.min(2500, now - exTs)) : 24;
+          this.sources.kraken.status = 'live';
+          this.sources.kraken.detail = 'Live Kraken V2 trade WS';
+          this.ingestTick('kraken', price, now, lat, false);
+        } catch {
+          // ignore
+        }
+      });
+
+      ws.on('close', () => this.scheduleReconnect('kraken', () => this.connectKraken()));
+      ws.on('error', () => {
+        ws.terminate();
+      });
+    } catch {
+      this.scheduleReconnect('kraken', () => this.connectKraken());
+    }
+  }
+
+  private scheduleReconnect(id: SpotVenueId, fn: () => void): void {
     if (!this.running) return;
     if (this.sources[id].status === 'live') {
       this.sources[id].status = 'reconnecting';
@@ -405,7 +553,7 @@ export class PriceAggregator {
   }
 
   private ingestTick(
-    sourceId: 'binance' | 'coinbase' | 'bybit',
+    sourceId: SpotVenueId,
     price: number,
     nowMs: number,
     latencyMs: number,
@@ -435,6 +583,14 @@ export class PriceAggregator {
     }
 
     const src = this.sources[sourceId];
+    if (src.lastPrice !== null && Number.isFinite(src.lastPrice)) {
+      const diff = price - src.lastPrice;
+      if (Math.abs(diff) >= 0.05) {
+        src.prevPrice = src.lastPrice;
+        src.lastDelta = diff;
+        src.lastDeltaTs = nowMs;
+      }
+    }
     src.lastPrice = price;
     const safeLat = Number.isFinite(latencyMs) && latencyMs >= 0 ? latencyMs : 12;
     src.latencyMs = src.latencyMs === 0 ? safeLat : src.latencyMs * 0.8 + safeLat * 0.2;
@@ -612,12 +768,76 @@ export class PriceAggregator {
       this.supertrendDir = -1;
     }
 
+    // Sub-second 250ms & 1000ms price impulses from zero-allocation Float64Array ring buffer
+    let impulse250msUsd = 0;
+    let impulse1sUsd = 0;
+    if (this.ringCount >= 2) {
+      const maxWalk = Math.min(this.ringCount - 1, 90);
+      let found250 = false;
+      let found1s = false;
+      for (let i = 1; i <= maxWalk; i++) {
+        const idx = (this.ringHead - 1 - i + RING_CAPACITY) % RING_CAPACITY;
+        const ageSec = nowSec - this.tsRing[idx];
+        if (!found250 && ageSec >= 0.22) {
+          impulse250msUsd = median - this.priceRing[idx];
+          found250 = true;
+        }
+        if (!found1s && ageSec >= 0.95) {
+          impulse1sUsd = median - this.priceRing[idx];
+          found1s = true;
+          break;
+        }
+      }
+      if (!found250) {
+        const prevIdx = (this.ringHead - 2 + RING_CAPACITY) % RING_CAPACITY;
+        impulse250msUsd = median - this.priceRing[prevIdx];
+      }
+      if (!found1s) {
+        const oldestIdx = (this.ringHead - 1 - maxWalk + RING_CAPACITY) % RING_CAPACITY;
+        impulse1sUsd = median - this.priceRing[oldestIdx];
+      }
+    }
+
+    // 5-Exchange Sub-Second Lead Quorum Consensus (venues agreeing in last 750ms)
+    let upVotes = 0;
+    let downVotes = 0;
+    let fastestVenue = 'binance';
+    let fastestLat = Number.POSITIVE_INFINITY;
+    for (const s of Object.values(this.sources)) {
+      if (s.status === 'live' && nowMs - s.lastUpdateTs < 6000) {
+        if (s.latencyMs < fastestLat) {
+          fastestLat = s.latencyMs;
+          fastestVenue = s.id;
+        }
+        if (nowMs - s.lastDeltaTs <= 950) {
+          if (s.lastDelta > 0.05) upVotes += 1;
+          else if (s.lastDelta < -0.05) downVotes += 1;
+        } else if (s.lastPrice !== null) {
+          if (s.lastPrice - median > 0.8) upVotes += 1;
+          else if (s.lastPrice - median < -0.8) downVotes += 1;
+        }
+      }
+    }
+    const leadQuorumDirection: -1 | 0 | 1 =
+      upVotes > downVotes && upVotes >= 2
+        ? 1
+        : downVotes > upVotes && downVotes >= 2
+          ? -1
+          : 0;
+    const leadQuorumCount =
+      leadQuorumDirection === 1 ? upVotes : leadQuorumDirection === -1 ? downVotes : Math.max(upVotes, downVotes);
+
     this.state = {
       medianPrice: median,
       emaFast: Number.isFinite(this.emaFast) ? this.emaFast : median,
       emaSlow: Number.isFinite(this.emaSlow) ? this.emaSlow : median,
       velocityPerSec: velocity,
       acceleration,
+      impulse250msUsd: Number.isFinite(impulse250msUsd) ? Math.round(impulse250msUsd * 100) / 100 : 0,
+      impulse1sUsd: Number.isFinite(impulse1sUsd) ? Math.round(impulse1sUsd * 100) / 100 : 0,
+      leadQuorumDirection,
+      leadQuorumCount,
+      fastestVenue,
       direction,
       confidence: Number.isFinite(confidence) ? confidence : 0.1,
       feedSpreadBps: Number.isFinite(spreadBps) ? spreadBps : 0.4,

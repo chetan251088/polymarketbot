@@ -1,0 +1,24 @@
+[Unit]
+Description=PolyPulse Bare-Metal Headless HFT Engine (Zero-UI Mode for Hermes Agent)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/polypulse
+Environment=NODE_ENV=production
+Environment=HEADLESS_MODE=true
+Environment=HEADLESS_HOST=127.0.0.1
+Environment=HEADLESS_PORT=3000
+EnvironmentFile=/opt/polypulse/.env
+ExecStart=/usr/bin/npx tsx /opt/polypulse/headless.ts
+Restart=always
+RestartSec=2
+# High scheduling priority & open file descriptor limits for low-latency WebSockets
+Nice=-10
+LimitNOFILE=65535
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

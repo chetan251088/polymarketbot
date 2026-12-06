@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
+    "headless": "tsx headless.ts",
+    "headless:stdio": "tsx headless.ts --stdio",
+    "cli": "tsx scripts/polypulse-cli.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

@@ -5,6 +5,7 @@ import type {
   AiDynamicStrategy,
   LearningConfig,
   LearningCycleReport,
+  MicroArbConfig,
   MistakeGuardrailRule,
   PersistenceStatus,
   SmartOrderRouterConfig,
@@ -18,6 +19,7 @@ export interface PersistedMemorySnapshot {
   savedAt: number;
   learningConfig?: Partial<LearningConfig>;
   routerConfig?: Partial<SmartOrderRouterConfig>;
+  microArbConfig?: Partial<MicroArbConfig>;
   strategies?: StrategyControllerConfig[];
   journal: TradeJournalEntry[];
   guardrails: MistakeGuardrailRule[];
@@ -67,6 +69,7 @@ export class PersistenceStore {
         savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
         learningConfig: parsed.learningConfig,
         routerConfig: parsed.routerConfig,
+        microArbConfig: parsed.microArbConfig,
         strategies: Array.isArray(parsed.strategies) ? parsed.strategies : undefined,
         journal: Array.isArray(parsed.journal) ? parsed.journal.slice(0, 500) : [],
         guardrails: Array.isArray(parsed.guardrails) ? parsed.guardrails.slice(0, 32) : [],

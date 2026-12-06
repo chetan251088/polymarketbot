@@ -7,7 +7,8 @@ PolyPulse is a full-stack, ultra-low-latency trading engine and institutional te
 ## What It Does (In Simple Terms)
 
 ### 1. Ultra-Fast Live Market Pipeline (Sub-Millisecond Hot Loop)
-- **7 Live Data Feeds**: Streams real-time prices from **Binance Spot**, **Coinbase**, **Bybit**, **Binance USD-M Perpetuals** (`BTC-PERP`, `ETH-PERP`, `SOL-PERP`), **Polymarket Gamma**, **Polymarket CLOB REST**, and **Polymarket CLOB L2 WebSocket** (`wss://ws-subscriptions-clob.polymarket.com/ws/market`) into zero-allocation memory buffers.
+- **9 Live Data Feeds**: Streams real-time prices from **5 independent BTC spot exchanges** (**Binance Spot**, **Coinbase**, **Bybit**, **OKX**, **Kraken**), **Binance USD-M Perpetuals** (`BTC-PERP`, `ETH-PERP`, `SOL-PERP`), **Polymarket Gamma**, **Polymarket CLOB REST**, and **Polymarket CLOB L2 WebSocket** (`wss://ws-subscriptions-clob.polymarket.com/ws/market`) into zero-allocation Float64 ring buffers.
+- **BTC 5m Microsecond Arbitrage & Sub-Second Dynamic Reversal Engine**: Evaluates 5-venue sub-second quorum consensus + 250ms/1s spot impulses + Perp CVD/basis on every incoming exchange tick (`<100µs`), sniping lagging Polymarket 5m quotes via IOC and atomically reversing (`YES <-> NO`) open positions in a fraction of a second on strike crosses, multi-exchange quorum snaps, or Perp CVD flips.
 - **Maker-First Post-Only Smart Order Router (`Pipeline` Tab)**: Routes non-urgent signals as resting Post-Only Maker limit quotes 1 tick inside the spread to earn maker rebates and save taker fees, with **Adverse Selection Auto-Cancel** (~400–650ms) whenever BTC spot moves sharply against the quote. Urgent arb/gamma/sniper signals route immediately as IOC Taker orders.
 - **Slippage & Latency Decay Attribution**: Every fill records order type (`MAKER_POST_ONLY` vs `IOC_TAKER`), expected vs. actual fill price, slippage in bps, execution latency in µs, and maker rebate / taker fee, flagging `SLIPPAGE_BLEED` in the journal.
 - **3-Plane Zero-Blocking Speed Architecture**:
@@ -66,14 +67,22 @@ All API keys and private credentials are read **server-side only** from environm
 | `GEMINI_API_KEY` | Enables Direct Gemini AI learning fallback (`gemini-4-hydrogen`) |
 | `TELEGRAM_BOT_TOKEN` | Connects your live Telegram bot (from `@BotFather`) and auto-registers the native `/` command menu |
 | `TELEGRAM_CHAT_ID` | Locks Telegram commands and real-time trade alerts to your chat ID |
+| `AGENT_API_TOKEN` | Secures `/api/agent/*` with constant-time `Authorization: Bearer` auth for remote VPS Hermes Agent control |
+| `HEADLESS_MODE` | Set `"true"` (or run `npm run headless`) to disable UI/Vite/Dashboard WS for bare-metal HFT speed |
 
-### Local Commands
+### Local & Bare-Metal VPS Headless Commands
 ```bash
 npm install
-npm run dev      # Starts Express + WebSocket HFT Engine + Dashboard on port 3000
-npm run build    # Production build
-npm start        # Run production server
+npm run headless        # Ultra-fast bare-metal Headless Daemon (Zero UI, Zero Vite, Zero Dashboard WS)
+npm run headless:stdio  # Bare-metal Headless Daemon + direct stdin/stdout NDJSON IPC for Hermes Agent
+npm run cli -- pulse    # Hermes CLI: compact ~1KB JSON pulse (also: enter, flip, arm, kill, config, watch)
+npm run dev             # Full UI + Engine mode whenever you want to inspect the dashboard
+npm run build && npm start
 ```
+
+### Remote VPS + Hermes Agent Deployment
+- **`deploy/polypulse-headless.service`**: Ready-to-use `systemd` service file running `headless.ts` at high CPU priority (`Nice=-10`) bound to `127.0.0.1` by default.
+- **`deploy/hermes-skill.md`**: Drop-in tool & CLI operating manual for your Hermes Agent covering `GET /api/agent/manifest`, `GET /api/agent/pulse`, `GET /api/agent/stream` (SSE), `POST /api/agent/exec`, and `npm run cli`.
 
 ---
 

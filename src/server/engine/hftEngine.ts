@@ -6,6 +6,8 @@ import type {
   EngineRuntimeState,
   EngineSnapshot,
   EquityPoint,
+  MicroArbConfig,
+  MicroFlipEvent,
   NewsCatalystEvent,
   PerpDeskConfig,
   PerpPositionRecord,
@@ -26,6 +28,7 @@ import { PolymarketScanner } from '../feeds/polymarketScanner.ts';
 import { PriceAggregator } from '../feeds/priceAggregator.ts';
 import { AiLearningEngine, type HotMetricContext } from '../learning/aiLearningEngine.ts';
 import { PersistenceStore } from '../storage/persistenceStore.ts';
+import { MicroArbFlipEngine } from './microArbEngine.ts';
 import { computeApexSignal, PerpExecutionEngine } from './perpEngine.ts';
 import { ProtectionManager } from './protections.ts';
 import { SmartOrderRouter, type RoutedFillResult } from './smartOrderRouter.ts';
@@ -42,6 +45,7 @@ export interface EngineCallbacks {
     message: string,
     meta?: { executorId?: string; lockId?: string },
   ) => void;
+  onAgentEvent?: (eventType: string, data: Record<string, unknown>) => void;
 }
 
 /**
@@ -60,7 +64,11 @@ export class PolyPulseEngine {
   public readonly clobAdapter = new PolymarketClobAdapter();
   public readonly learning = new AiLearningEngine();
   public readonly router = new SmartOrderRouter();
+  public readonly microArb = new MicroArbFlipEngine();
   public readonly persistence = new PersistenceStore();
+
+  public readonly headlessMode: boolean;
+  public readonly agentAuthRequired: boolean;
 
   private strategies: StrategyControllerConfig[] = structuredClone(DEFAULT_STRATEGIES);
   private strategyMetrics: Record<StrategyId, StrategyMetrics>;
@@ -113,7 +121,9 @@ export class PolyPulseEngine {
   private telegramLogProvider: () => TelegramMessage[] = () => [];
   private callbacks: EngineCallbacks = {};
 
-  constructor() {
+  constructor(options?: { headlessMode?: boolean; agentAuthRequired?: boolean }) {
+    this.headlessMode = Boolean(options?.headlessMode);
+    this.agentAuthRequired = Boolean(options?.agentAuthRequired);
     this.strategyMetrics = this.initMetrics();
     this.latestApex = computeApexSignal({
       btc: this.aggregator.getState(),
@@ -136,11 +146,14 @@ export class PolyPulseEngine {
       onAlert: (msg) => this.callbacks.onAlert?.('protection', msg),
     });
 
-    // Hydrate durable AI Learning memory, Guardrails, Shadow Tournament & Strategy/Router tuning from disk
+    // Hydrate durable AI Learning memory, Guardrails, Shadow Tournament & Strategy/Router/MicroArb tuning from disk
     const saved = this.persistence.loadSync();
     if (saved) {
       if (saved.routerConfig) {
         this.router.updateConfig(saved.routerConfig);
+      }
+      if (saved.microArbConfig) {
+        this.microArb.updateConfig(saved.microArbConfig);
       }
       if (Array.isArray(saved.strategies)) {
         for (const s of saved.strategies) {
@@ -205,6 +218,7 @@ export class PolyPulseEngine {
       version: 2,
       savedAt: Date.now(),
       routerConfig: this.router.getConfig(),
+      microArbConfig: this.microArb.getConfig(),
       strategies: structuredClone(this.strategies),
       ...this.learning.exportForPersistence(),
     }));
@@ -220,6 +234,12 @@ export class PolyPulseEngine {
 
   public updateRouterConfig(patch: Partial<SmartOrderRouterConfig>): SmartOrderRouterConfig {
     const updated = this.router.updateConfig(patch);
+    this.persistence.markDirty();
+    return updated;
+  }
+
+  public updateMicroArbConfig(patch: Partial<MicroArbConfig>): MicroArbConfig {
+    const updated = this.microArb.updateConfig(patch);
     this.persistence.markDirty();
     return updated;
   }
@@ -248,6 +268,21 @@ export class PolyPulseEngine {
       if (m) {
         this.spawnExecutorFromFill(fill, btc, btcPerp, m, now);
       }
+    }
+
+    // 2B. FAST-PATH: Sub-Millisecond BTC 5m Micro-Arb & Dynamic Fraction-of-a-Second Flip Engine
+    const microAction = this.microArb.evaluateHotTick({
+      now,
+      armed: this.engine.armed && !this.engine.killSwitchEngaged,
+      allowEntries: this.engine.mode === 'paper',
+      btc,
+      btcPerp,
+      btc5m,
+      activeExecutors: this.activeExecutors,
+      availableCashUsd: this.engine.availableCashUsd,
+    });
+    if (microAction && btc5m) {
+      this.executeMicroArbAction(microAction, btc, btcPerp, btc5m, now, startNs);
     }
 
     const apexStrat = this.strategies.find((s) => s.id === 'apex_crypto_scalper');
@@ -1134,6 +1169,355 @@ export class PolyPulseEngine {
     };
   }
 
+  /**
+   * Executes a sub-millisecond BTC 5m Micro-Arb IOC entry or atomic YES <-> NO Dynamic Flip
+   * inside the synchronous Hot Loop.
+   */
+  private executeMicroArbAction(
+    action: NonNullable<ReturnType<MicroArbFlipEngine['evaluateHotTick']>>,
+    btc: AggregatedBtcState,
+    btcPerp: ReturnType<PerpFeedService['getMarket']>,
+    btc5m: NonNullable<ReturnType<PolymarketScanner['getMarket']>>,
+    now: number,
+    startNs: number,
+  ): void {
+    const strat =
+      this.strategies.find((s) => s.id === 'btc_latency_scalp') ?? this.strategies[0];
+
+    if (action.kind === 'DYNAMIC_FLIP' && action.closeExecutorId) {
+      const flipT0 = performance.now();
+      const existing = this.activeExecutors.find((e) => e.id === action.closeExecutorId);
+      if (!existing || (existing.side !== 'YES' && existing.side !== 'NO')) return;
+
+      const fromSide = existing.side;
+      const exitPrice = fromSide === 'YES' ? btc5m.yesBid : btc5m.noBid;
+      const closed = this.closeExecutor(
+        existing.id,
+        `Dynamic Flip ${fromSide}->${action.side} (${action.trigger})`,
+        exitPrice,
+      );
+
+      // Immediately open opposite side via IOC Taker in the exact same hot-loop tick
+      const expectedMid = action.side === 'YES' ? btc5m.yesMid : btc5m.noMid;
+      const slippageBps = Math.round(((action.entryPrice - expectedMid) / Math.max(0.01, expectedMid)) * 10_000 * 10) / 10;
+      const feeUsd = -Math.round(action.sizeUsd * 0.0015 * 1000) / 1000;
+      const flipLatencyUs = Math.max(12, Math.round((performance.now() - flipT0) * 1000));
+
+      const fill: RoutedFillResult = {
+        controllerId: strat.id,
+        controllerName: `Micro-Flip (${action.trigger})`,
+        marketId: btc5m.id,
+        marketQuestion: btc5m.question,
+        side: action.side,
+        orderType: 'TAKER_IOC',
+        fillPrice: action.entryPrice,
+        expectedPrice: expectedMid,
+        slippageBps,
+        executionLatencyUs: flipLatencyUs,
+        feeOrRebateUsd: feeUsd,
+        sizeUsd: action.sizeUsd,
+        netEdgePct: action.netEdgePct,
+        modelProb: action.fairProb,
+        tripleBarrier: {
+          takeProfitPct: 0.045,
+          stopLossPct: 0.028,
+          trailingActivationPct: 0.018,
+          trailingDeltaPct: 0.009,
+          timeLimitSec: Math.min(75, Math.max(18, btc5m.secondsRemaining - 8)),
+        },
+        summary: action.detail,
+      };
+      this.spawnExecutorFromFill(
+        fill,
+        btc,
+        btcPerp,
+        btc5m,
+        now,
+        { kellyFraction: 0.25, requestedUsd: action.sizeUsd, approvedUsd: action.sizeUsd },
+        [
+          {
+            gateName: 'Sub-Second Dynamic Reversal Engine',
+            passed: true,
+            detail: `Atomic ${fromSide}->${action.side} flip in ${flipLatencyUs}µs via ${action.trigger}`,
+          },
+        ],
+        action.side === 'YES' ? 'BUY_YES' : 'BUY_NO',
+        action.netEdgePct + 0.0018,
+      );
+
+      const flipEvent: MicroFlipEvent = {
+        id: `flip-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: now,
+        marketId: btc5m.id,
+        fromSide,
+        toSide: action.side,
+        trigger: action.trigger === 'QUORUM_LAG_SNIPE' ? 'QUORUM_SNAP' : action.trigger,
+        flipLatencyUs,
+        closedPnlUsd: closed?.realizedPnlUsd ?? 0,
+        oldExitPrice: exitPrice,
+        newEntryPrice: action.entryPrice,
+        quorumCount: btc.leadQuorumCount,
+        impulse250msUsd: btc.impulse250msUsd,
+        btcSpot: btc.medianPrice,
+        priceToBeat: btc5m.priceToBeat,
+        detail: action.detail,
+      };
+      this.microArb.recordFlipEvent(flipEvent);
+      this.callbacks.onAgentEvent?.('dynamic_flip', flipEvent as unknown as Record<string, unknown>);
+      return;
+    }
+
+    // MICRO_ENTRY IOC fast path
+    const gateCheck = this.protections.evaluateGates({
+      engine: this.engine,
+      btc,
+      market: btc5m,
+      strategy: strat,
+      activeExecutors: this.activeExecutors,
+      netEdgePct: action.netEdgePct,
+      proposedUsd: action.sizeUsd,
+    });
+    if (!gateCheck.allowed) return;
+
+    const expectedMid = action.side === 'YES' ? btc5m.yesMid : btc5m.noMid;
+    const slippageBps = Math.round(((action.entryPrice - expectedMid) / Math.max(0.01, expectedMid)) * 10_000 * 10) / 10;
+    const execUs = Math.max(10, Math.round((performance.now() - startNs) * 1000));
+    const fill: RoutedFillResult = {
+      controllerId: strat.id,
+      controllerName: 'BTC 5m Micro-Arb (5-Venue)',
+      marketId: btc5m.id,
+      marketQuestion: btc5m.question,
+      side: action.side,
+      orderType: 'TAKER_IOC',
+      fillPrice: action.entryPrice,
+      expectedPrice: expectedMid,
+      slippageBps,
+      executionLatencyUs: execUs,
+      feeOrRebateUsd: -Math.round(action.sizeUsd * 0.0015 * 1000) / 1000,
+      sizeUsd: action.sizeUsd,
+      netEdgePct: action.netEdgePct,
+      modelProb: action.fairProb,
+      tripleBarrier: {
+        takeProfitPct: 0.042,
+        stopLossPct: 0.026,
+        trailingActivationPct: 0.018,
+        trailingDeltaPct: 0.008,
+        timeLimitSec: Math.min(80, Math.max(18, btc5m.secondsRemaining - 8)),
+      },
+      summary: action.detail,
+    };
+    this.microArb.recordMicroEntry();
+    this.spawnExecutorFromFill(
+      fill,
+      btc,
+      btcPerp,
+      btc5m,
+      now,
+      { kellyFraction: 0.25, requestedUsd: action.sizeUsd, approvedUsd: action.sizeUsd },
+      gateCheck.gates,
+      action.side === 'YES' ? 'BUY_YES' : 'BUY_NO',
+      action.netEdgePct + 0.0018,
+    );
+    this.callbacks.onAgentEvent?.('micro_entry', {
+      marketId: btc5m.id,
+      side: action.side,
+      entryPrice: action.entryPrice,
+      sizeUsd: action.sizeUsd,
+      edgeBps: Math.round(action.netEdgePct * 10_000),
+      quorumCount: btc.leadQuorumCount,
+      latencyUs: execUs,
+    });
+  }
+
+  /**
+   * Instant atomic YES <-> NO reversal for BTC 5m triggered by Hermes Agent or Operator.
+   * If no 5m position is open, enters in the requested target side (or current live micro-arb bias).
+   */
+  public forceFlip5m(params?: {
+    targetSide?: 'YES' | 'NO';
+    sizeUsd?: number;
+    reason?: string;
+  }): { ok: boolean; flip?: MicroFlipEvent; opened?: PositionExecutorRecord; error?: string } {
+    const t0 = performance.now();
+    const now = Date.now();
+    const btc5m = this.scanner.getMarket('pm-btc-5m-updown');
+    if (!btc5m) return { ok: false, error: 'BTC 5m contract unavailable' };
+    const btc = this.aggregator.getState();
+    const btcPerp = this.perpFeed.getMarket('BTC-PERP');
+    const fairUp = this.microArb.computeFastFairUpProb(btc, btcPerp, btc5m);
+
+    const open5m = this.activeExecutors.find(
+      (e) => e.marketId === btc5m.id && (e.side === 'YES' || e.side === 'NO'),
+    );
+
+    if (open5m && (open5m.side === 'YES' || open5m.side === 'NO')) {
+      const fromSide = open5m.side;
+      const toSide: 'YES' | 'NO' =
+        params?.targetSide && params.targetSide !== fromSide
+          ? params.targetSide
+          : fromSide === 'YES'
+            ? 'NO'
+            : 'YES';
+      const exitPrice = fromSide === 'YES' ? btc5m.yesBid : btc5m.noBid;
+      const closed = this.closeExecutor(
+        open5m.id,
+        params?.reason ?? `Agent/Operator Atomic Flip ${fromSide}->${toSide}`,
+        exitPrice,
+      );
+      const entryPrice = toSide === 'YES' ? btc5m.yesAsk : btc5m.noAsk;
+      const sizeUsd = params?.sizeUsd ?? open5m.sizeUsd;
+      const opened = this.forceEnter(toSide, btc5m.id, sizeUsd);
+      const flipLatencyUs = Math.max(12, Math.round((performance.now() - t0) * 1000));
+      const flipEvent: MicroFlipEvent = {
+        id: `flip-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: now,
+        marketId: btc5m.id,
+        fromSide,
+        toSide,
+        trigger: 'AGENT_OVERRIDE',
+        flipLatencyUs,
+        closedPnlUsd: closed?.realizedPnlUsd ?? 0,
+        oldExitPrice: exitPrice,
+        newEntryPrice: entryPrice,
+        quorumCount: btc.leadQuorumCount,
+        impulse250msUsd: btc.impulse250msUsd,
+        btcSpot: btc.medianPrice,
+        priceToBeat: btc5m.priceToBeat,
+        detail: params?.reason ?? `Instant atomic ${fromSide}->${toSide} reversal executed in ${flipLatencyUs}µs.`,
+      };
+      this.microArb.recordFlipEvent(flipEvent);
+      this.callbacks.onAgentEvent?.('dynamic_flip', flipEvent as unknown as Record<string, unknown>);
+      return { ok: true, flip: flipEvent, opened: opened ?? undefined };
+    }
+
+    const side: 'YES' | 'NO' = params?.targetSide ?? (fairUp >= 0.5 ? 'YES' : 'NO');
+    const opened = this.forceEnter(side, btc5m.id, params?.sizeUsd ?? this.microArb.getConfig().maxSizeUsd);
+    if (!opened) return { ok: false, error: 'Unable to open BTC 5m position' };
+    return { ok: true, opened };
+  }
+
+  /**
+   * Ultra-compact ~1KB JSON pulse for Headless Hermes Agent control loops.
+   * Zero heavy arrays, zero UI formatting overhead.
+   */
+  public getAgentPulse(): Record<string, unknown> {
+    const btc = this.aggregator.getState();
+    const btc5m = this.scanner.getMarket('pm-btc-5m-updown');
+    const btcPerp = this.perpFeed.getMarket('BTC-PERP');
+    const micro = this.microArb.getTelemetry(this.headlessMode, this.agentAuthRequired);
+    const execQ = this.router.getQualityMetrics(this.scanner.clobWs.getStats());
+
+    return {
+      ts: Date.now(),
+      headlessMode: this.headlessMode,
+      agentAuthRequired: this.agentAuthRequired,
+      engine: {
+        armed: this.engine.armed,
+        mode: this.engine.mode,
+        killSwitch: this.engine.killSwitchEngaged,
+        equityUsd: this.engine.equityUsd,
+        availableCashUsd: this.engine.availableCashUsd,
+        exposureUsd: this.engine.totalExposureUsd,
+        realizedPnlUsd: this.engine.realizedPnlUsd,
+        unrealizedPnlUsd: this.engine.unrealizedPnlUsd,
+        winRatePct: this.engine.winRatePct,
+        closedTrades: this.engine.totalClosedTrades,
+        avgTickUs: this.engine.avgTickToTradeUs,
+        p99TickUs: this.engine.p99TickToTradeUs,
+        uptimeSec: this.engine.uptimeSec,
+      },
+      feeds: [
+        ...this.aggregator.getFeedStatuses(),
+        this.perpFeed.getFeedStatus(),
+        ...this.scanner.getFeedStatuses(),
+      ].map((f) => ({
+        id: f.id,
+        status: f.status,
+        price: f.lastPrice,
+        latMs: f.latencyMs,
+        tps: f.ticksPerSec,
+      })),
+      btc: {
+        median: btc.medianPrice,
+        vel: btc.velocityPerSec,
+        impulse250ms: btc.impulse250msUsd,
+        impulse1s: btc.impulse1sUsd,
+        quorumDir: btc.leadQuorumDirection,
+        quorumCount: btc.leadQuorumCount,
+        fastestVenue: btc.fastestVenue,
+        spreadBps: btc.feedSpreadBps,
+        perpBasisBps: btcPerp.basisBps,
+        perpCvd10sUsd: btcPerp.cvd10sUsd,
+        fundingAprPct: btcPerp.fundingAprPct,
+      },
+      btc5m: btc5m
+        ? {
+            id: btc5m.id,
+            priceToBeat: btc5m.priceToBeat,
+            distUsd: Math.round((btc.medianPrice - btc5m.priceToBeat) * 100) / 100,
+            secLeft: btc5m.secondsRemaining,
+            yesBid: btc5m.yesBid,
+            yesAsk: btc5m.yesAsk,
+            noBid: btc5m.noBid,
+            noAsk: btc5m.noAsk,
+            spreadBps: btc5m.spreadBps,
+            ofi: btc5m.ofiScore,
+            tox: btc5m.toxicityScore,
+            fairUpProb: micro.fairUpProb,
+            liveBias: micro.liveBias,
+            liveEdgeBps: micro.liveEdgeBps,
+          }
+        : null,
+      microArb: {
+        config: micro.config,
+        decisionUs: micro.decisionLatencyUs,
+        flipsThisWindow: micro.flipsThisWindow,
+        totalMicroEntries: micro.totalMicroEntries,
+        totalDynamicFlips: micro.totalDynamicFlips,
+        avgFlipUs: micro.avgFlipLatencyUs,
+        lastFlip: micro.recentFlips[0] ?? null,
+      },
+      apex: {
+        score: this.latestApex.compositeScore,
+        regime: this.latestApex.regime,
+        bias: this.latestApex.bias,
+        actionable: this.latestApex.actionable,
+      },
+      router: {
+        makerFillRatePct: execQ.makerFillRatePct,
+        avgSlipBps: execQ.avgSlippageBps,
+        netFeeSavingsUsd: execQ.netFeeSavingsUsd,
+        l2WsUps: execQ.l2WsUpdatesPerSec,
+      },
+      openPositions: this.activeExecutors.map((e) => ({
+        id: e.id,
+        marketId: e.marketId,
+        controller: e.controllerId,
+        side: e.side,
+        entry: e.entryPrice,
+        mark: e.markPrice,
+        sizeUsd: e.sizeUsd,
+        uPnlUsd: e.unrealizedPnlUsd,
+        ageSec: Math.round((Date.now() - e.openedAt) / 1000),
+      })),
+      openPerps: this.perpEngine.getOpenPositions().map((p) => ({
+        id: p.id,
+        symbol: p.symbol,
+        side: p.side,
+        lev: p.leverage,
+        marginUsd: p.marginUsd,
+        uPnlUsd: p.unrealizedPnlUsd,
+      })),
+      locks: this.protections.getActiveLocks().map((l) => ({
+        id: l.id,
+        rule: l.rule,
+        scope: l.scope,
+        secLeft: Math.max(0, Math.round((l.expiresAt - Date.now()) / 1000)),
+      })),
+      strategiesEnabled: this.strategies.filter((s) => s.enabled).map((s) => s.id),
+    };
+  }
+
   public getSnapshot(): EngineSnapshot {
     return {
       engine: { ...this.engine },
@@ -1151,6 +1535,7 @@ export class PolyPulseEngine {
       pendingMakerOrders: this.router.getPendingAndRecentOrders(),
       routerConfig: this.router.getConfig(),
       executionQuality: this.router.getQualityMetrics(this.scanner.clobWs.getStats()),
+      microArb: this.microArb.getTelemetry(this.headlessMode, this.agentAuthRequired),
       traces: this.traces.slice(0, 60).map((t) => ({ ...t })),
       protections: this.protections.getConfig(),
       locks: this.protections.getActiveLocks(),

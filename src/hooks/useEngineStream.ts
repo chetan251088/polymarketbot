@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   EngineSnapshot,
+  MicroArbConfig,
   PerpDeskConfig,
   PerpSymbol,
   ProtectionRulesConfig,
@@ -274,6 +275,29 @@ export function useEngineStream() {
     return res.json();
   }, []);
 
+  const updateMicroArbConfig = useCallback(async (patch: Partial<MicroArbConfig>) => {
+    const res = await fetch('/api/micro-arb/config', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) throw new Error('Failed to update BTC 5m Micro-Arb settings');
+    return res.json();
+  }, []);
+
+  const triggerFlip5m = useCallback(
+    async (payload?: { targetSide?: 'YES' | 'NO'; sizeUsd?: number; reason?: string }) => {
+      const res = await fetch('/api/micro-arb/flip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      });
+      if (!res.ok) throw new Error('Failed to trigger atomic 5m reversal');
+      return res.json();
+    },
+    [],
+  );
+
   const runAiLearningCycle = useCallback(async () => {
     const res = await fetch('/api/learning/run', { method: 'POST' });
     const body = (await res.json()) as { ok: boolean; error?: string };
@@ -371,6 +395,8 @@ export function useEngineStream() {
     updateLearningConfig,
     updateRouterConfig,
     flushPersistence,
+    updateMicroArbConfig,
+    triggerFlip5m,
     runAiLearningCycle,
     promoteMistakeCluster,
     toggleGuardrail,

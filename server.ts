@@ -5,6 +5,12 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { z } from 'zod';
+import {
+  isAgentAuthConfigured,
+  microArbConfigSchema,
+  mountHermesControlPlane,
+  verifyAgentBearerToken,
+} from './src/server/agent/hermesControlPlane.ts';
 import { PolyPulseEngine } from './src/server/engine/hftEngine.ts';
 import { TelegramRpcService } from './src/server/telegram/telegramRpc.ts';
 import type { StrategyId } from './src/shared/types.ts';
@@ -13,6 +19,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
+const HEADLESS_MODE =
+  process.env.HEADLESS_MODE === 'true' || process.argv.includes('--headless');
 const STRATEGY_IDS = [
   'apex_crypto_scalper',
   'perp_polymarket_hedge',
@@ -109,15 +117,19 @@ const catalystInjectSchema = z.object({
 
 async function startServer(): Promise<void> {
   const app = express();
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb' }));
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = HEADLESS_MODE ? null : new WebSocketServer({ server, path: '/ws' });
 
-  const engine = new PolyPulseEngine();
+  const engine = new PolyPulseEngine({
+    headlessMode: HEADLESS_MODE,
+    agentAuthRequired: isAgentAuthConfigured(),
+  });
 
   const broadcastState = (): void => {
-    if (wss.clients.size === 0) return;
+    if (!wss || wss.clients.size === 0) return;
     const payload = JSON.stringify({
       type: 'snapshot',
       data: engine.getSnapshot(),
@@ -134,17 +146,33 @@ async function startServer(): Promise<void> {
     () => telegramRpc.getStatus(),
     () => telegramRpc.getLog(),
   );
+
+  // Mount Hermes Agent Control Plane (/api/agent/manifest, /pulse, /stream, /exec)
+  const { pushAgentEvent } = mountHermesControlPlane({
+    app,
+    engine,
+    telegramRpc,
+    headlessMode: HEADLESS_MODE,
+    onMutated: broadcastState,
+  });
+
   engine.setCallbacks({
-    onAlert: (kind, msg, meta) => telegramRpc.dispatchAlert(kind, msg, meta),
+    onAlert: (kind, msg, meta) => {
+      telegramRpc.dispatchAlert(kind, msg, meta);
+      pushAgentEvent('alert', { kind, message: msg, meta, ts: Date.now() });
+    },
+    onAgentEvent: (eventType, data) => {
+      pushAgentEvent(eventType, data);
+    },
   });
 
   engine.start();
   telegramRpc.start();
 
-  // Coalesced Cold-Plane WebSocket push every 350ms so UI stays ultra-smooth without touching Hot Loop
-  const broadcastTimer = setInterval(broadcastState, 350);
+  // Coalesced Cold-Plane WebSocket push every 350ms ONLY when UI mode is enabled
+  const broadcastTimer = HEADLESS_MODE ? null : setInterval(broadcastState, 350);
 
-  wss.on('connection', (ws) => {
+  wss?.on('connection', (ws) => {
     ws.send(
       JSON.stringify({
         type: 'snapshot',
@@ -156,11 +184,61 @@ async function startServer(): Promise<void> {
   // --- REST API Routes ---
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, uptimeSec: engine.getSnapshot().engine.uptimeSec });
+    res.json({
+      ok: true,
+      headlessMode: HEADLESS_MODE,
+      agentAuthRequired: isAgentAuthConfigured(),
+      uptimeSec: engine.getSnapshot().engine.uptimeSec,
+    });
   });
 
-  app.get('/api/state', (_req, res) => {
+  app.get('/api/state', (req, res) => {
+    if (HEADLESS_MODE && !verifyAgentBearerToken(req.headers.authorization)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return;
+    }
     res.json(engine.getSnapshot());
+  });
+
+  // --- BTC 5m Micro-Arb & Sub-Second Dynamic Flip Routes ---
+  const microFlipSchema = z.object({
+    targetSide: z.enum(['YES', 'NO']).optional(),
+    sizeUsd: z.number().min(25).max(2500).optional(),
+    reason: z.string().max(160).optional(),
+  });
+
+  app.patch('/api/micro-arb/config', (req, res) => {
+    if (HEADLESS_MODE && !verifyAgentBearerToken(req.headers.authorization)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return;
+    }
+    const parsed = microArbConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid BTC 5m Micro-Arb configuration' });
+      return;
+    }
+    const config = engine.updateMicroArbConfig(parsed.data);
+    broadcastState();
+    res.json({ ok: true, microArbConfig: config });
+  });
+
+  app.post('/api/micro-arb/flip', (req, res) => {
+    if (HEADLESS_MODE && !verifyAgentBearerToken(req.headers.authorization)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return;
+    }
+    const parsed = microFlipSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid flip payload' });
+      return;
+    }
+    const result = engine.forceFlip5m(parsed.data);
+    broadcastState();
+    if (!result.ok) {
+      res.status(409).json(result);
+      return;
+    }
+    res.json(result);
   });
 
   app.post('/api/engine/master', (req, res) => {
@@ -527,31 +605,37 @@ async function startServer(): Promise<void> {
     res.send(JSON.stringify(bundle, null, 2));
   });
 
-  // --- Vite Middleware (Dev) or Static Assets (Prod) ---
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+  // --- Vite Middleware (Dev) or Static Assets (Prod) — Skipped Completely in HEADLESS_MODE ---
+  if (!HEADLESS_MODE) {
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(__dirname, 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`PolyPulse HFT Server listening on http://0.0.0.0:${PORT}`);
+    console.log(
+      HEADLESS_MODE
+        ? `PolyPulse HEADLESS HFT Engine listening on http://0.0.0.0:${PORT} (UI disabled)`
+        : `PolyPulse HFT Server listening on http://0.0.0.0:${PORT}`,
+    );
   });
 
   const shutdown = (): void => {
-    clearInterval(broadcastTimer);
+    if (broadcastTimer) clearInterval(broadcastTimer);
     telegramRpc.stop();
     engine.stop();
-    wss.close();
+    wss?.close();
     server.close();
   };
   process.on('SIGINT', shutdown);
