@@ -790,7 +790,7 @@ export class TelegramRpcService {
           `Private Key:     ${c.privateKeyConfigured ? 'CONFIGURED (Server Secret)' : 'NOT SET'}`,
           `L2 Auth State:   ${c.authenticated ? 'AUTHENTICATED' : 'UNAUTHENTICATED (Paper Mode)'}`,
           `Signer / Funder: ${c.signerAddressMasked ?? '—'} / ${c.funderAddressMasked ?? '—'} (sigType=${c.signatureType})`,
-          `USDC.e Balance:  ${c.usdcBalance !== null ? `$${c.usdcBalance.toFixed(2)}` : '—'} (Allowance: ${c.usdcAllowance !== null ? `$${c.usdcAllowance.toFixed(2)}` : '—'})`,
+          `USDC.e Balance:  ${c.usdcBalance !== null ? `$${c.usdcBalance.toFixed(2)}` : '—'} (Allowance: ${c.usdcAllowance !== null ? (c.usdcAllowance >= 1e9 ? 'Unlimited' : `$${c.usdcAllowance.toFixed(2)}`) : '—'})`,
           `Open CLOB Ords:  ${c.openClobOrders}`,
           `Geo Eligibility: ${c.geoBlocked === null ? 'Unknown' : c.geoBlocked ? `BLOCKED (${c.geoCountry ?? 'restricted'})` : `ALLOWED (${c.geoCountry ?? 'ok'})`}`,
           `Execution Mode:  ${c.executionMode.toUpperCase()} (POLYMARKET_LIVE_TRADING=${c.liveTradingEnabled ? 'true' : 'false'})`,

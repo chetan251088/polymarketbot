@@ -1,11 +1,19 @@
 import { AssetType, ClobClient, OrderType, Side } from '@polymarket/clob-client';
-import { createWalletClient, http } from 'viem';
+import { createPublicClient, createWalletClient, http, parseAbi } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { polygon } from 'viem/chains';
 import type { PolymarketClobStatus } from '../../shared/types.ts';
 
 const CLOB_HOST = 'https://clob.polymarket.com';
 const POLYGON_CHAIN_ID = 137;
+const POLYGON_USDCE_ADDRESS = '0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174' as const;
+const POLYGON_RPCS = [
+  'https://polygon-bor-rpc.publicnode.com',
+  'https://polygon-rpc.com',
+];
+const ERC20_BALANCE_ABI = parseAbi([
+  'function balanceOf(address owner) view returns (uint256)',
+]);
 
 function maskHexAddress(addr: string | null | undefined): string | null {
   if (!addr) return null;
@@ -20,6 +28,71 @@ function normalizePrivateKey(raw: string): `0x${string}` | null {
   const noPrefix = trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
   if (!/^[0-9a-fA-F]{64}$/.test(noPrefix)) return null;
   return `0x${noPrefix}`;
+}
+
+function normalizeAddress(raw: string): `0x${string}` | null {
+  const trimmed = raw.trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(trimmed)) return null;
+  return trimmed as `0x${string}`;
+}
+
+/**
+ * Polymarket CLOB returns USDC.e collateral in 6-decimal integer micro-units
+ * (e.g. "50000000" = $50.00). Handle both integer micro-units and decimal strings safely.
+ */
+function parseUsdcUnits(raw: unknown): number {
+  if (raw === null || raw === undefined) return 0;
+  const str = String(raw).trim();
+  if (!str) return 0;
+  const num = Number(str);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  const usd = str.includes('.') ? num : num / 1e6;
+  return Math.round(usd * 100) / 100;
+}
+
+function parseAllowanceResponse(bal: {
+  balance?: string;
+  allowance?: string;
+  allowances?: Record<string, string>;
+}): { balanceUsd: number; allowanceUsd: number } {
+  const balanceUsd = parseUsdcUnits(bal?.balance);
+  let allowanceUsd = parseUsdcUnits(bal?.allowance);
+  if (allowanceUsd === 0 && bal?.allowances && typeof bal.allowances === 'object') {
+    for (const val of Object.values(bal.allowances)) {
+      const parsed = parseUsdcUnits(val);
+      if (parsed > allowanceUsd) allowanceUsd = parsed;
+    }
+  }
+  return { balanceUsd, allowanceUsd };
+}
+
+async function fetchOnChainPolygonUsdce(
+  address: `0x${string}`,
+): Promise<{ balanceUsd: number | null; isContract: boolean }> {
+  for (const rpc of POLYGON_RPCS) {
+    try {
+      const pc = createPublicClient({
+        chain: polygon,
+        transport: http(rpc, { timeout: 4000 }),
+      });
+      const [rawBal, code] = await Promise.all([
+        pc.readContract({
+          address: POLYGON_USDCE_ADDRESS,
+          abi: ERC20_BALANCE_ABI,
+          functionName: 'balanceOf',
+          args: [address],
+        }),
+        pc.getCode({ address }),
+      ]);
+      return {
+        balanceUsd: Math.round((Number(rawBal) / 1e6) * 100) / 100,
+        isContract: Boolean(code && code !== '0x'),
+      };
+    } catch {
+      // Try next public Polygon RPC
+    }
+  }
+  return { balanceUsd: null, isContract: false };
 }
 
 /**
@@ -53,9 +126,11 @@ export class PolymarketClobAdapter {
 
   public async initializeAndVerify(): Promise<PolymarketClobStatus> {
     const rawKey = (process.env.POLYMARKET_PRIVATE_KEY ?? '').trim();
-    const funder = (process.env.POLYMARKET_FUNDER_ADDRESS ?? '').trim();
+    const rawFunder = (process.env.POLYMARKET_FUNDER_ADDRESS ?? '').trim();
+    const funder = normalizeAddress(rawFunder);
     const sigTypeRaw = Number(process.env.POLYMARKET_SIGNATURE_TYPE ?? '1');
-    const signatureType = Number.isInteger(sigTypeRaw) && sigTypeRaw >= 0 && sigTypeRaw <= 2 ? sigTypeRaw : 1;
+    let signatureType =
+      Number.isInteger(sigTypeRaw) && sigTypeRaw >= 0 && sigTypeRaw <= 2 ? sigTypeRaw : 1;
     const liveFlag = (process.env.POLYMARKET_LIVE_TRADING ?? 'false').trim().toLowerCase() === 'true';
 
     const apiKey = (process.env.POLYMARKET_API_KEY ?? '').trim();
@@ -65,7 +140,7 @@ export class PolymarketClobAdapter {
     this.status.privateKeyConfigured = Boolean(rawKey);
     this.status.funderConfigured = Boolean(funder);
     this.status.signatureType = signatureType;
-    this.status.funderAddressMasked = maskHexAddress(funder || null);
+    this.status.funderAddressMasked = maskHexAddress(funder || rawFunder || null);
     this.status.liveTradingEnabled = liveFlag;
     this.status.executionMode = 'paper'; // Only becomes 'live' if authenticated + liveFlag + not geoblocked
     this.status.lastCheckedAt = Date.now();
@@ -103,7 +178,7 @@ export class PolymarketClobAdapter {
       const signer = createWalletClient({
         account,
         chain: polygon,
-        transport: http('https://polygon-rpc.com'),
+        transport: http(POLYGON_RPCS[0]),
       });
       this.status.signerAddressMasked = maskHexAddress(account.address);
 
@@ -122,50 +197,115 @@ export class PolymarketClobAdapter {
         creds = derived;
       }
 
-      // Step 2: Instantiate full L2 authenticated ClobClient
-      const authedClient = new ClobClient(
-        CLOB_HOST,
-        POLYGON_CHAIN_ID,
-        signer,
-        creds,
-        signatureType,
-        funder || undefined,
-      );
-      this.client = authedClient;
-      this.status.authenticated = true;
+      const funderDiffersFromSigner =
+        Boolean(funder) && funder!.toLowerCase() !== account.address.toLowerCase();
 
-      // Step 3: Query real Polygon USDC.e collateral balance & allowance
-      try {
-        const bal = (await authedClient.getBalanceAllowance({
-          asset_type: AssetType.COLLATERAL,
-        })) as { balance?: string; allowance?: string };
-        const rawBal = Number(bal?.balance ?? 0);
-        const rawAllow = Number(bal?.allowance ?? 0);
-        // Polymarket returns USDC.e in 6-decimal micro-units
-        this.status.usdcBalance = Number.isFinite(rawBal)
-          ? Math.round((rawBal > 10000 ? rawBal / 1e6 : rawBal) * 100) / 100
-          : 0;
-        this.status.usdcAllowance = Number.isFinite(rawAllow)
-          ? Math.round((rawAllow > 10000 ? rawAllow / 1e6 : rawAllow) * 100) / 100
-          : 0;
-      } catch (balErr) {
-        const msg = balErr instanceof Error ? balErr.message : 'Balance query failed';
-        this.status.lastError = `Authenticated, but balance check returned: ${msg}`;
+      // Step 2: Check real on-chain Polygon USDC.e balance for funder (and signer if different)
+      const targetWallet = funder ?? account.address;
+      const [onChainFunder, onChainSigner] = await Promise.all([
+        fetchOnChainPolygonUsdce(targetWallet),
+        funderDiffersFromSigner
+          ? fetchOnChainPolygonUsdce(account.address)
+          : Promise.resolve({ balanceUsd: null, isContract: false }),
+      ]);
+
+      // Build ordered list of signature types to probe: start with configured signatureType,
+      // and if funder is a distinct proxy wallet returning $0, probe Gnosis Safe (2) and Poly Proxy (1).
+      const candidateSigTypes: number[] = [signatureType];
+      if (funderDiffersFromSigner) {
+        if (!candidateSigTypes.includes(2)) candidateSigTypes.push(2);
+        if (!candidateSigTypes.includes(1)) candidateSigTypes.push(1);
       }
 
-      // Step 4: Query currently open Polymarket CLOB orders
-      try {
-        const openOrders = await authedClient.getOpenOrders();
-        this.status.openClobOrders = Array.isArray(openOrders) ? openOrders.length : 0;
-      } catch {
-        // non-fatal
+      let bestClient: ClobClient | null = null;
+      let bestSigType = signatureType;
+      let bestBalance = 0;
+      let bestAllowance = 0;
+      let lastBalErr: string | null = null;
+
+      for (const sigCandidate of candidateSigTypes) {
+        const clientCandidate = new ClobClient(
+          CLOB_HOST,
+          POLYGON_CHAIN_ID,
+          signer,
+          creds,
+          sigCandidate,
+          sigCandidate === 0 ? undefined : (funder || undefined),
+        );
+        if (!bestClient) {
+          bestClient = clientCandidate;
+          bestSigType = sigCandidate;
+        }
+        try {
+          const bal = (await clientCandidate.getBalanceAllowance({
+            asset_type: AssetType.COLLATERAL,
+          })) as { balance?: string; allowance?: string; allowances?: Record<string, string> };
+          const parsed = parseAllowanceResponse(bal);
+          if (
+            parsed.balanceUsd > bestBalance ||
+            (parsed.balanceUsd === bestBalance && parsed.allowanceUsd > bestAllowance)
+          ) {
+            bestClient = clientCandidate;
+            bestSigType = sigCandidate;
+            bestBalance = parsed.balanceUsd;
+            bestAllowance = parsed.allowanceUsd;
+          }
+          // Stop probing early once we have a non-zero balance (or if configured type is already valid)
+          if (bestBalance > 0 || !funderDiffersFromSigner) break;
+        } catch (balErr) {
+          lastBalErr = balErr instanceof Error ? balErr.message : 'Balance query failed';
+        }
+      }
+
+      // If user configured signatureType=0 with a smart-contract proxy funder, prefer 2 (Gnosis Safe) or 1
+      if (
+        bestBalance === 0 &&
+        funderDiffersFromSigner &&
+        signatureType === 0 &&
+        onChainFunder.isContract
+      ) {
+        bestSigType = 2;
+        bestClient = new ClobClient(
+          CLOB_HOST,
+          POLYGON_CHAIN_ID,
+          signer,
+          creds,
+          2,
+          funder || undefined,
+        );
+      }
+
+      this.client = bestClient;
+      this.status.signatureType = bestSigType;
+      this.status.authenticated = Boolean(bestClient);
+
+      // Use CLOB reported collateral balance, falling back to verified Polygon on-chain USDC.e balance
+      const onChainUsd = Math.max(
+        onChainFunder.balanceUsd ?? 0,
+        !funder ? (onChainSigner.balanceUsd ?? 0) : 0,
+      );
+      this.status.usdcBalance = bestBalance > 0 ? bestBalance : onChainUsd;
+      this.status.usdcAllowance = bestAllowance;
+
+      if (lastBalErr && this.status.usdcBalance === 0) {
+        this.status.lastError = `Authenticated, but balance check returned: ${lastBalErr}`;
+      }
+
+      // Step 3: Query currently open Polymarket CLOB orders
+      if (this.client) {
+        try {
+          const openOrders = await this.client.getOpenOrders();
+          this.status.openClobOrders = Array.isArray(openOrders) ? openOrders.length : 0;
+        } catch {
+          // non-fatal
+        }
       }
 
       if (liveFlag && this.status.geoBlocked !== true) {
         this.status.executionMode = 'live';
       } else if (liveFlag && this.status.geoBlocked === true) {
         this.status.executionMode = 'paper';
-        this.status.lastError = `Server region (${this.status.geoCountry ?? 'unknown'}) is geo-restricted by Polymarket CLOB — safely held in Paper Mode`;
+        this.status.lastError = `Server region (${this.status.geoCountry ?? 'unknown'}) is geo-restricted by Polymarket CLOB — safely held in Paper Mode (Wallet USDC.e: $${(this.status.usdcBalance ?? 0).toFixed(2)})`;
       }
     } catch (err) {
       this.status.authenticated = false;
@@ -195,11 +335,12 @@ export class PolymarketClobAdapter {
       return { ok: false, reason: 'Contract uses synthetic window token ID — paper-matched only' };
     }
     try {
-      const shares = Math.max(1, Math.floor((params.sizeUsd / Math.max(0.05, params.price)) * 100) / 100);
+      const clampedPrice = Math.min(0.99, Math.max(0.01, Math.round(params.price * 100) / 100));
+      const shares = Math.max(1, Math.floor((params.sizeUsd / clampedPrice) * 100) / 100);
       const response = (await this.client.createAndPostOrder(
         {
           tokenID: params.tokenId,
-          price: Math.round(params.price * 100) / 100,
+          price: clampedPrice,
           side: params.side === 'BUY' ? Side.BUY : Side.SELL,
           size: shares,
         },

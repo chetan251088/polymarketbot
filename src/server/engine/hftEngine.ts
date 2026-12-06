@@ -12,6 +12,8 @@ import type {
   PerpDeskConfig,
   PerpPositionRecord,
   PerpSymbol,
+  PolymarketClobStatus,
+  PolymarketContract,
   PositionExecutorRecord,
   ProtectionLock,
   ProtectionRulesConfig,
@@ -83,6 +85,7 @@ export class PolyPulseEngine {
   private lastStrategyTradeTs = new Map<string, number>();
   private grossProfitUsd = 0;
   private grossLossUsd = 0;
+  private clobSyncTimer: NodeJS.Timeout | null = null;
 
   private engine: EngineRuntimeState = {
     armed: true,
@@ -222,14 +225,85 @@ export class PolyPulseEngine {
       strategies: structuredClone(this.strategies),
       ...this.learning.exportForPersistence(),
     }));
-    void this.clobAdapter.initializeAndVerify();
+    void this.syncClobState();
+    this.clobSyncTimer = setInterval(() => {
+      if (this.clobAdapter.getStatus().privateKeyConfigured) {
+        void this.syncClobState();
+      }
+    }, 60_000);
   }
 
   public stop(): void {
+    if (this.clobSyncTimer) {
+      clearInterval(this.clobSyncTimer);
+      this.clobSyncTimer = null;
+    }
     this.persistence.flushSyncAndStop();
     this.aggregator.stop();
     this.scanner.stop();
     this.perpFeed.stop();
+  }
+
+  /**
+   * Verifies Polymarket CLOB L1/L2 auth + real Polygon USDC.e wallet balance and
+   * automatically switches Session Equity from the simulated paper bankroll to the
+   * real wallet balance whenever live execution mode is active.
+   */
+  public async syncClobState(): Promise<PolymarketClobStatus> {
+    const status = await this.clobAdapter.initializeAndVerify();
+    if (status.executionMode === 'live' && typeof status.usdcBalance === 'number') {
+      const prevStart = this.engine.startingEquityUsd;
+      const liveWalletUsd = Math.max(0, Math.round(status.usdcBalance * 100) / 100);
+      this.engine.startingEquityUsd = liveWalletUsd;
+      // Reset peak & initial curve anchor when switching from paper baseline to live wallet
+      if (prevStart === STARTING_EQUITY_USD && this.engine.totalClosedTrades === 0) {
+        this.engine.peakEquityUsd = liveWalletUsd;
+        this.equityCurve = [
+          {
+            ts: Date.now(),
+            equityUsd: liveWalletUsd,
+            realizedPnlUsd: this.engine.realizedPnlUsd,
+          },
+        ];
+      }
+      this.recalculatePortfolio(Date.now());
+    }
+    return status;
+  }
+
+  private dispatchLiveClobOrder(
+    exec: PositionExecutorRecord,
+    market: PolymarketContract | undefined,
+    orderSide: 'BUY' | 'SELL',
+    price: number,
+  ): void {
+    if (this.clobAdapter.getStatus().executionMode !== 'live') return;
+    if (!market || exec.side === 'ARB_BOTH') return;
+    const tokenId = exec.side === 'YES' ? market.yesTokenId : market.noTokenId;
+    if (!tokenId) return;
+    void this.clobAdapter
+      .submitLiveOrder({
+        tokenId,
+        side: orderSide,
+        price,
+        sizeUsd: exec.sizeUsd,
+      })
+      .then((res) => {
+        const trace = this.traces.find((t) => t.id === exec.traceId);
+        if (trace) {
+          const note = res.ok
+            ? ` [CLOB LIVE ${orderSide} #${res.orderId ?? 'ok'}]`
+            : ` [CLOB ${orderSide} skipped: ${res.reason ?? 'unknown'}]`;
+          if (orderSide === 'BUY') {
+            trace.summary = `${trace.summary}${note}`;
+          } else if (trace.exitSummary) {
+            trace.exitSummary = `${trace.exitSummary}${note}`;
+          }
+        }
+      })
+      .catch(() => {
+        // Non-blocking: never disturb hot loop
+      });
   }
 
   public updateRouterConfig(patch: Partial<SmartOrderRouterConfig>): SmartOrderRouterConfig {
@@ -572,6 +646,7 @@ export class PolyPulseEngine {
           trailingStopPrice: null,
         };
         this.activeExecutors.unshift(executor);
+        this.dispatchLiveClobOrder(executor, market, 'BUY', executor.entryPrice);
         this.learning.captureEntrySnapshot(executor.id, {
           btc,
           apex: this.latestApex,
@@ -705,6 +780,7 @@ export class PolyPulseEngine {
 
     this.closedExecutors.unshift(exec);
     if (this.closedExecutors.length > MAX_CLOSED) this.closedExecutors.pop();
+    this.dispatchLiveClobOrder(exec, this.scanner.getMarket(exec.marketId), 'SELL', exitPrice);
 
     // Update associated DecisionTrace exit summary
     const trace = this.traces.find((t) => t.id === exec.traceId);
@@ -855,7 +931,7 @@ export class PolyPulseEngine {
     this.engine.totalExposureUsd = Math.round(totalExposure * 100) / 100;
     this.engine.unrealizedPnlUsd = Math.round(totalUnrealized * 100) / 100;
     this.engine.equityUsd =
-      Math.round((STARTING_EQUITY_USD + this.engine.realizedPnlUsd + totalUnrealized) * 100) / 100;
+      Math.round((this.engine.startingEquityUsd + this.engine.realizedPnlUsd + totalUnrealized) * 100) / 100;
     this.engine.availableCashUsd = Math.max(
       0,
       Math.round((this.engine.equityUsd - totalExposure) * 100) / 100,
@@ -1010,6 +1086,7 @@ export class PolyPulseEngine {
       feeOrRebateUsd: fill.feeOrRebateUsd,
     };
     this.activeExecutors.unshift(executor);
+    this.dispatchLiveClobOrder(executor, market, 'BUY', executor.entryPrice);
     this.learning.captureEntrySnapshot(executor.id, {
       btc,
       apex: this.latestApex,
@@ -1125,6 +1202,7 @@ export class PolyPulseEngine {
       trailingStopPrice: null,
     };
     this.activeExecutors.unshift(executor);
+    this.dispatchLiveClobOrder(executor, market, 'BUY', executor.entryPrice);
     this.recalculatePortfolio(now);
     return executor;
   }

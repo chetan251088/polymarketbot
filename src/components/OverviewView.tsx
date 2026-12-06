@@ -181,7 +181,20 @@ export function OverviewView({
       {/* 4-Column Slim Institutional KPI Grid */}
       <section className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 divide-x divide-[#1E2530] bg-[#090B0E]">
         <div className="px-5 py-4">
-          <div className="text-xs text-[#64748B]">Session Equity · Net P&amp;L</div>
+          <div className="flex items-center justify-between gap-2 text-xs text-[#64748B]">
+            <span>
+              {snapshot.clob.executionMode === 'live'
+                ? 'Live Wallet Equity · Net P&L'
+                : 'Paper Bankroll · Net P&L'}
+            </span>
+            <span
+              className={`text-[10px] font-mono uppercase tracking-wider ${
+                snapshot.clob.executionMode === 'live' ? 'text-[#10B981]' : 'text-[#F59E0B]'
+              }`}
+            >
+              {snapshot.clob.executionMode === 'live' ? 'LIVE CLOB' : 'PAPER'}
+            </span>
+          </div>
           <div className="mt-1.5 flex items-baseline gap-2.5">
             <span className="text-xl font-semibold tabular text-[#F1F5F9]">
               ${engine.equityUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
@@ -198,6 +211,18 @@ export function OverviewView({
             Realized {engine.realizedPnlUsd >= 0 ? '+' : ''}${engine.realizedPnlUsd.toFixed(2)} · Open{' '}
             {engine.unrealizedPnlUsd >= 0 ? '+' : ''}${engine.unrealizedPnlUsd.toFixed(2)}
           </div>
+          {snapshot.clob.privateKeyConfigured && (
+            <div className="mt-1 text-[10px] font-mono text-[#94A3B8] truncate" title={snapshot.clob.lastError ?? undefined}>
+              Wallet USDC.e:{' '}
+              <span className="text-[#22D3EE]">
+                ${(snapshot.clob.usdcBalance ?? 0).toFixed(2)}
+              </span>{' '}
+              · sigType {snapshot.clob.signatureType}
+              {snapshot.clob.geoBlocked && snapshot.clob.liveTradingEnabled ? (
+                <span className="text-[#F59E0B]"> · Geo-blocked ({snapshot.clob.geoCountry ?? 'region'})</span>
+              ) : null}
+            </div>
+          )}
         </div>
 
         <div className="px-5 py-4">

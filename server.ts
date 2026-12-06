@@ -335,13 +335,13 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/clob/verify', async (_req, res) => {
-    const status = await engine.clobAdapter.initializeAndVerify();
+    const status = await engine.syncClobState();
     broadcastState();
     res.json({ ok: true, clob: status });
   });
 
   app.post('/api/clob/verify', async (_req, res) => {
-    const status = await engine.clobAdapter.initializeAndVerify();
+    const status = await engine.syncClobState();
     broadcastState();
     res.json({ ok: true, clob: status });
   });
