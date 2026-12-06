@@ -56,6 +56,8 @@ export default function App() {
     updateDynamicStrategy,
     deleteDynamicStrategy,
     saveJournalNote,
+    updateRouterConfig,
+    flushPersistence,
   } = useEngineStream();
 
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
@@ -220,6 +222,7 @@ export default function App() {
                 onUpdateDynamicStrategy={updateDynamicStrategy}
                 onDeleteDynamicStrategy={deleteDynamicStrategy}
                 onSaveJournalNote={saveJournalNote}
+                onFlushPersistence={flushPersistence}
               />
             )}
             {activeTab === 'strategies' && (
@@ -230,6 +233,7 @@ export default function App() {
                 snapshot={snapshot}
                 onInspectTrace={handleInspectTrace}
                 onInjectCatalyst={injectCatalyst}
+                onUpdateRouterConfig={updateRouterConfig}
               />
             )}
             {activeTab === 'risk' && (

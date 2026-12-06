@@ -3,14 +3,16 @@ import {
   Brain,
   Check,
   Cpu,
-  FlaskConical,
+  Database,
   Layers,
   Play,
   RotateCcw,
+  Save,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
+  Trophy,
   X,
 } from 'lucide-react';
 import type {
@@ -28,6 +30,10 @@ interface AiLearningViewProps {
     autoLearnEveryNTrades?: number;
     autoApplyGuardrails?: boolean;
     autoApplyReworks?: boolean;
+    ensembleCriticEnabled?: boolean;
+    criticModel?: string;
+    autoPromoteTournamentWinners?: boolean;
+    tournamentMinShadowTrades?: number;
   }) => Promise<unknown>;
   onRunCycle: () => Promise<unknown>;
   onPromoteCluster: (clusterId: string) => Promise<unknown>;
@@ -40,6 +46,7 @@ interface AiLearningViewProps {
   ) => Promise<unknown>;
   onDeleteDynamicStrategy: (id: string) => Promise<unknown>;
   onSaveJournalNote: (journalId: string, note: string) => Promise<unknown>;
+  onFlushPersistence: () => Promise<unknown>;
 }
 
 function fmtUsd(v: number | null | undefined): string {
@@ -98,11 +105,13 @@ export function AiLearningView({
   onUpdateDynamicStrategy,
   onDeleteDynamicStrategy,
   onSaveJournalNote,
+  onFlushPersistence,
 }: AiLearningViewProps) {
   const { learning, engine } = snapshot;
   const [customModel, setCustomModel] = useState(learning.config.openRouterModel);
   const [actionError, setActionError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [savingDisk, setSavingDisk] = useState(false);
   const [journalFilter, setJournalFilter] = useState<'all' | 'losses' | 'wins'>('all');
   const [selectedReportIdx, setSelectedReportIdx] = useState(0);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
@@ -184,7 +193,20 @@ export function AiLearningView({
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={savingDisk}
+              onClick={() => {
+                setSavingDisk(true);
+                void onFlushPersistence().finally(() => setSavingDisk(false));
+              }}
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-mono border border-[#1E2530] bg-[#090B0E] text-[#94A3B8] hover:text-[#F1F5F9] hover:border-[#22D3EE] transition-colors"
+              title={`Durable atomic persistence: ${learning.persistence.filePath}`}
+            >
+              <Save className="w-3.5 h-3.5 text-[#10B981]" />
+              {savingDisk ? 'Flushing...' : `Save Disk (${learning.persistence.saveCount})`}
+            </button>
             <button
               type="button"
               disabled={learning.status.running || submitting}
@@ -192,9 +214,11 @@ export function AiLearningView({
               className="flex items-center gap-2 px-4 py-2 text-xs font-medium border border-[#22D3EE] bg-[#22D3EE]/15 text-[#22D3EE] hover:bg-[#22D3EE]/25 disabled:opacity-50 transition-colors"
             >
               <Play className="w-3.5 h-3.5" />
-              {learning.status.running || submitting
-                ? 'Running Cold-Plane Analysis...'
-                : 'Run AI Post-Mortem & Evolve'}
+              {learning.status.stage === 'critiquing'
+                ? 'Stage-2 Risk Critic Auditing...'
+                : learning.status.running || submitting
+                  ? 'Stage-1 Proposing on Cold Plane...'
+                  : 'Run AI Post-Mortem & Evolve'}
             </button>
           </div>
         </div>
@@ -374,6 +398,69 @@ export function AiLearningView({
           </div>
         </div>
 
+        {/* Multi-Model Ensemble Risk Critic + Durable Disk Persistence Bar */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-px bg-[#1E2530] border border-[#1E2530]">
+          <div className="lg:col-span-7 bg-[#090B0E] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-1.5 text-xs font-medium text-[#F1F5F9] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={learning.config.ensembleCriticEnabled}
+                  onChange={(e) =>
+                    void onUpdateConfig({ ensembleCriticEnabled: e.target.checked })
+                  }
+                  className="accent-[#22D3EE]"
+                />
+                Stage-2 Multi-Model Risk Critic
+              </label>
+              <select
+                aria-label="Stage-2 Risk Critic model"
+                disabled={!learning.config.ensembleCriticEnabled}
+                value={learning.config.criticModel}
+                onChange={(e) => void onUpdateConfig({ criticModel: e.target.value })}
+                className="bg-[#0F1318] border border-[#1E2530] px-2 py-1 text-xs font-mono text-[#22D3EE] focus:outline-none focus:border-[#22D3EE] disabled:opacity-40"
+              >
+                {learning.availableOpenRouterModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    Critic: {m.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-center gap-3 text-[11px] font-mono text-[#94A3B8]">
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={learning.config.autoPromoteTournamentWinners}
+                  onChange={(e) =>
+                    void onUpdateConfig({ autoPromoteTournamentWinners: e.target.checked })
+                  }
+                  className="accent-[#10B981]"
+                />
+                Auto-Promote Tournament Winners
+              </label>
+              <span className="text-[#64748B]">
+                (Min {learning.config.tournamentMinShadowTrades} shadow trades)
+              </span>
+            </div>
+          </div>
+
+          <div className="lg:col-span-5 bg-[#090B0E] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+            <span className="flex items-center gap-1.5 text-[#94A3B8]">
+              <Database className="w-3.5 h-3.5 text-[#10B981]" />
+              <span className="text-[#F1F5F9]">{learning.persistence.filePath}</span>
+            </span>
+            <span className="text-[#64748B]">
+              {learning.persistence.lastSavedAt
+                ? `Saved ${fmtTime(learning.persistence.lastSavedAt)}`
+                : 'Ready'}{' '}
+              · Restored {learning.persistence.restoredJournalCount}J/
+              {learning.persistence.restoredGuardrailsCount}G/
+              {learning.persistence.restoredStrategiesCount}S
+            </span>
+          </div>
+        </div>
+
         {/* Real Error Banner (Never Faked) */}
         {(actionError || learning.status.lastError) && (
           <div className="px-3.5 py-2.5 border border-[#EF4444]/40 bg-[#EF4444]/10 text-xs text-[#FCA5A5] flex items-center justify-between gap-3">
@@ -512,6 +599,20 @@ export function AiLearningView({
                   {displayedReport.rootCauseAnalysis}
                 </p>
 
+                {displayedReport.criticModel && (
+                  <div className="border border-[#22D3EE]/30 bg-[#22D3EE]/5 px-3 py-2 text-[11px] font-mono text-[#CBD5E1] flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      <strong className="text-[#22D3EE]">
+                        Stage-2 Risk Critic ({displayedReport.criticModel}):
+                      </strong>{' '}
+                      Adversarial overfitting &amp; win-blocking audit complete.
+                    </span>
+                    <span className="text-[#F59E0B]">
+                      {displayedReport.criticRejectedCount ?? 0} weak rule(s) vetoed
+                    </span>
+                  </div>
+                )}
+
                 {displayedReport.mistakePatterns.length > 0 && (
                   <div className="space-y-1.5 pt-1">
                     <div className="text-[11px] uppercase tracking-wider text-[#F59E0B] font-medium">
@@ -580,6 +681,19 @@ export function AiLearningView({
                           >
                             {prop.status}
                           </span>
+                          {prop.criticVerdict && (
+                            <span
+                              title={prop.criticNote ?? ''}
+                              className={`px-1.5 py-0.5 text-[10px] font-mono uppercase border ${
+                                prop.criticVerdict === 'APPROVED'
+                                  ? 'border-[#10B981]/40 text-[#10B981]'
+                                  : 'border-[#F59E0B]/40 text-[#F59E0B]'
+                              }`}
+                            >
+                              CRITIC {prop.criticVerdict}
+                              {typeof prop.criticScore === 'number' ? ` ${prop.criticScore}` : ''}
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] font-mono text-[#94A3B8]">
                           Evidence: {prop.evidenceCount} trade(s) · Est Replay:{' '}
@@ -590,6 +704,11 @@ export function AiLearningView({
                       </div>
 
                       <p className="text-xs text-[#94A3B8]">{prop.rationale}</p>
+                      {prop.criticNote && (
+                        <p className="text-[11px] font-mono text-[#22D3EE]">
+                          Critic Audit: {prop.criticNote}
+                        </p>
+                      )}
 
                       <div className="flex flex-wrap gap-1.5">
                         {diffs.map((d, i) => (
@@ -640,25 +759,25 @@ export function AiLearningView({
             )}
           </div>
 
-          {/* 3. AI-Created Declarative Strategies (Shadow Sandbox -> Live Promotion) */}
+          {/* 3. Walk-Forward Shadow Tournament (AI-Created Declarative Strategies) */}
           <div className="p-5 bg-[#090B0E] space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <FlaskConical className="w-4 h-4 text-[#22D3EE]" />
+                <Trophy className="w-4 h-4 text-[#22D3EE]" />
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-[#F1F5F9]">
-                  AI-Synthesized Declarative Strategies ({learning.dynamicStrategies.length})
+                  Walk-Forward Shadow Tournament ({learning.dynamicStrategies.length})
                 </h2>
               </div>
               <span className="text-[11px] text-[#64748B]">
-                Zero eval() · Starts in Shadow Sandbox before Live promotion
+                Zero eval() · Live Sharpe &amp; Drawdown scoring · Auto-graduates winners
               </span>
             </div>
 
             {learning.dynamicStrategies.length === 0 ? (
               <div className="border border-[#1E2530] bg-[#0F1318] p-4 text-xs text-[#64748B]">
-                No AI-created strategies yet. Every learning cycle can synthesize new pure-numeric
-                factor strategies that run live in Shadow Mode (&lt;10µs) so you can verify shadow
-                win-rate & P&L before promoting them to Live Paper execution.
+                No AI-created tournament contenders yet. Every learning cycle synthesizes pure-numeric
+                factor strategies (&lt;10µs hot-loop eval) that compete in the Walk-Forward Shadow
+                Tournament and auto-promote once they beat Sharpe &ge; 1.1 &amp; WR &ge; 55%.
               </div>
             ) : (
               <div className="space-y-2.5">
@@ -666,26 +785,41 @@ export function AiLearningView({
                   const shadowTotal = st.stats.shadowWins + st.stats.shadowLosses;
                   const shadowWr =
                     shadowTotal > 0 ? ((st.stats.shadowWins / shadowTotal) * 100).toFixed(0) : '—';
+                  const statusTone =
+                    st.tournamentStatus === 'PROMOTED_LIVE'
+                      ? 'border-[#10B981]/50 text-[#10B981] bg-[#10B981]/10'
+                      : st.tournamentStatus === 'READY_TO_PROMOTE'
+                        ? 'border-[#22D3EE]/60 text-[#22D3EE] bg-[#22D3EE]/10'
+                        : st.tournamentStatus === 'ELIMINATED'
+                          ? 'border-[#EF4444]/50 text-[#EF4444] bg-[#EF4444]/10'
+                          : 'border-[#F59E0B]/50 text-[#F59E0B] bg-[#F59E0B]/10';
                   return (
                     <div
                       key={st.id}
                       className="border border-[#1E2530] bg-[#0F1318] p-3.5 space-y-2.5"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="text-xs font-semibold text-[#F1F5F9]">{st.name}</span>
                           <span
-                            className={`px-1.5 py-0.5 text-[10px] font-mono uppercase border ${
-                              st.shadowOnly
-                                ? 'border-[#F59E0B]/50 text-[#F59E0B] bg-[#F59E0B]/10'
-                                : 'border-[#10B981]/50 text-[#10B981] bg-[#10B981]/10'
-                            }`}
+                            className={`px-1.5 py-0.5 text-[10px] font-mono uppercase border ${statusTone}`}
                           >
-                            {st.shadowOnly ? 'SHADOW SANDBOX' : 'LIVE PAPER'}
+                            {st.tournamentStatus === 'QUALIFYING'
+                              ? `QUALIFYING ${shadowTotal}/${learning.config.tournamentMinShadowTrades}`
+                              : st.tournamentStatus.replace(/_/g, ' ')}
                           </span>
                           <span className="px-1.5 py-0.5 text-[10px] font-mono border border-[#1E2530] text-[#94A3B8]">
                             {st.sideLogic}
                           </span>
+                          {st.criticVerdict && (
+                            <span
+                              title={st.criticNote ?? ''}
+                              className="px-1.5 py-0.5 text-[10px] font-mono border border-[#10B981]/40 text-[#10B981]"
+                            >
+                              CRITIC {st.criticVerdict}
+                              {typeof st.criticScore === 'number' ? ` ${st.criticScore}` : ''}
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-1.5">
                           <button
@@ -739,11 +873,7 @@ export function AiLearningView({
                         </span>
                       </div>
 
-                      <div className="grid grid-cols-3 gap-2 pt-1 border-t border-[#1E2530] text-[11px] font-mono">
-                        <div>
-                          <span className="text-[#64748B]">Signals: </span>
-                          <span className="text-[#F1F5F9]">{st.stats.signalsFired}</span>
-                        </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1.5 border-t border-[#1E2530] text-[11px] font-mono">
                         <div>
                           <span className="text-[#64748B]">Shadow: </span>
                           <span
@@ -751,7 +881,27 @@ export function AiLearningView({
                               st.stats.shadowPnlUsd >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'
                             }
                           >
-                            {fmtUsd(st.stats.shadowPnlUsd)} ({shadowWr}% WR, {shadowTotal}T)
+                            {fmtUsd(st.stats.shadowPnlUsd)} ({shadowWr}% WR)
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[#64748B]">Sharpe: </span>
+                          <span
+                            className={
+                              st.stats.shadowSharpe >= 1.1
+                                ? 'text-[#10B981]'
+                                : st.stats.shadowSharpe < 0
+                                  ? 'text-[#EF4444]'
+                                  : 'text-[#F1F5F9]'
+                            }
+                          >
+                            {st.stats.shadowSharpe.toFixed(2)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[#64748B]">Max DD: </span>
+                          <span className="text-[#F59E0B]">
+                            -${st.stats.shadowMaxDrawdownUsd.toFixed(2)}
                           </span>
                         </div>
                         <div>
@@ -803,11 +953,23 @@ export function AiLearningView({
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="text-xs font-semibold text-[#F1F5F9]">{g.name}</span>
                           <span className="px-1.5 py-0.5 text-[10px] font-mono border border-[#1E2530] text-[#94A3B8]">
                             {g.source}
                           </span>
+                          {g.criticVerdict && (
+                            <span
+                              title={g.criticNote ?? ''}
+                              className={`px-1.5 py-0.5 text-[10px] font-mono border ${
+                                g.criticVerdict === 'APPROVED'
+                                  ? 'border-[#10B981]/40 text-[#10B981]'
+                                  : 'border-[#F59E0B]/40 text-[#F59E0B]'
+                              }`}
+                            >
+                              CRITIC {g.criticVerdict}
+                            </span>
+                          )}
                         </div>
                         <p className="text-[11px] text-[#94A3B8] mt-0.5">{g.description}</p>
                       </div>
@@ -979,12 +1141,30 @@ export function AiLearningView({
                       <span>{fmtTime(j.timestamp)}</span>
                     </div>
 
-                    <div className="text-[10px] font-mono text-[#94A3B8] bg-[#090B0E] border border-[#1E2530] px-2 py-1">
-                      Apex {j.entrySnapshot.apexScore >= 0 ? '+' : ''}
-                      {j.entrySnapshot.apexScore.toFixed(0)} ({j.entrySnapshot.apexRegime}) · Tox{' '}
-                      {j.entrySnapshot.toxicityScore.toFixed(2)} · Sprd {j.entrySnapshot.spreadBps}
-                      bps · OFI {(j.entrySnapshot.ofiScore * 100).toFixed(0)}% · RSI{' '}
-                      {j.entrySnapshot.rsi14.toFixed(0)}
+                    <div className="text-[10px] font-mono text-[#94A3B8] bg-[#090B0E] border border-[#1E2530] px-2 py-1 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Apex {j.entrySnapshot.apexScore >= 0 ? '+' : ''}
+                        {j.entrySnapshot.apexScore.toFixed(0)} ({j.entrySnapshot.apexRegime}) · Tox{' '}
+                        {j.entrySnapshot.toxicityScore.toFixed(2)} · Sprd {j.entrySnapshot.spreadBps}
+                        bps · OFI {(j.entrySnapshot.ofiScore * 100).toFixed(0)}% · RSI{' '}
+                        {j.entrySnapshot.rsi14.toFixed(0)}
+                      </span>
+                      {j.execution && (
+                        <span
+                          className={
+                            j.execution.orderType === 'MAKER_POST_ONLY'
+                              ? 'text-[#10B981]'
+                              : 'text-[#F59E0B]'
+                          }
+                        >
+                          {j.execution.orderType === 'MAKER_POST_ONLY' ? 'MAKER' : 'IOC'}{' '}
+                          {j.execution.slippageBps >= 0 ? '+' : ''}
+                          {j.execution.slippageBps.toFixed(1)}bps · {j.execution.executionLatencyUs}µs
+                          {j.execution.feeOrRebateUsd !== 0
+                            ? ` · ${j.execution.feeOrRebateUsd >= 0 ? '+' : '-'}$${Math.abs(j.execution.feeOrRebateUsd).toFixed(3)}`
+                            : ''}
+                        </span>
+                      )}
                     </div>
 
                     {editingNoteId === j.id ? (

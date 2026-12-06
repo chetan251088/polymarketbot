@@ -5,6 +5,7 @@ import type {
   OrderBookLevel,
   PolymarketContract,
 } from '../../shared/types.ts';
+import { PolymarketClobWsFeed } from './polymarketClobWs.ts';
 
 function clamp(v: number, min: number, max: number): number {
   if (!Number.isFinite(v)) return (min + max) / 2;
@@ -68,12 +69,14 @@ export class PolymarketScanner {
 
   private pollTimer: NodeJS.Timeout | null = null;
   private lastCatalystVelocityTs = 0;
+  public readonly clobWs = new PolymarketClobWsFeed();
 
   constructor() {
     this.seedCoreContracts(97420);
   }
 
   public start(): void {
+    this.clobWs.start();
     void this.pollGammaAndClob();
     this.pollTimer = setInterval(() => {
       void this.pollGammaAndClob();
@@ -81,6 +84,7 @@ export class PolymarketScanner {
   }
 
   public stop(): void {
+    this.clobWs.stop();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -88,7 +92,7 @@ export class PolymarketScanner {
   }
 
   public getFeedStatuses(): FeedSourceStatus[] {
-    return [{ ...this.gammaStatus }, { ...this.clobStatus }];
+    return [{ ...this.gammaStatus }, { ...this.clobStatus }, this.clobWs.getFeedStatus()];
   }
 
   public getMarkets(): PolymarketContract[] {
@@ -318,9 +322,27 @@ export class PolymarketScanner {
       });
     }
 
-    // Keep live Gamma secondary markets gently updated with microstructure ticks
+    // Overlay real-time L2 WebSocket books onto live Gamma contracts (zero polling jitter)
     for (const m of this.markets.values()) {
       if (m.id === 'pm-btc-5m-updown' || m.id === 'pm-btc-15m-updown') continue;
+      const liveWsBook = this.clobWs.getLiveBook(m.yesTokenId);
+      if (liveWsBook) {
+        m.yesBid = liveWsBook.bestBid;
+        m.yesAsk = liveWsBook.bestAsk;
+        m.yesMid = Math.round(liveWsBook.microPrice * 1000) / 1000;
+        m.noBid = Math.round(clamp(1 - liveWsBook.bestAsk, 0.02, 0.97) * 1000) / 1000;
+        m.noAsk = Math.round(clamp(1 - liveWsBook.bestBid, 0.03, 0.98) * 1000) / 1000;
+        m.noMid = Math.round((1 - m.yesMid) * 1000) / 1000;
+        m.paritySumAsk = Math.round((m.yesAsk + m.noAsk) * 10000) / 10000;
+        m.spreadBps = Math.round(((m.yesAsk - m.yesBid) / Math.max(0.05, m.yesMid)) * 10_000);
+        m.ofiScore = liveWsBook.ofiScore;
+        m.toxicityScore = Math.round(clamp(0.1 + Math.abs(liveWsBook.ofiScore) * 0.45, 0.05, 0.9) * 1000) / 1000;
+        m.modelUpProb = clamp(liveWsBook.microPrice + liveWsBook.ofiScore * 0.014, 0.04, 0.96);
+        m.bids = liveWsBook.bids;
+        m.asks = liveWsBook.asks;
+        continue;
+      }
+
       const prevMid = Number.isFinite(m.yesMid) ? m.yesMid : 0.5;
       const prevOfi = Number.isFinite(m.ofiScore) ? m.ofiScore : 0;
       const drift = (Math.random() - 0.5) * 0.0025;
@@ -426,6 +448,15 @@ export class PolymarketScanner {
           history: existing?.history ?? [],
         });
         added += 1;
+      }
+
+      // Subscribe live Polymarket CLOB L2 WebSocket to all discovered token IDs
+      const liveTokenIds: string[] = [];
+      for (const m of this.markets.values()) {
+        if (m.yesTokenId.length >= 16) liveTokenIds.push(m.yesTokenId);
+      }
+      if (liveTokenIds.length > 0) {
+        this.clobWs.syncAssetIds(liveTokenIds);
       }
 
       // Probe real CLOB orderbook latency if token available

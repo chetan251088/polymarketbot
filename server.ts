@@ -16,6 +16,9 @@ const PORT = Number(process.env.PORT || 3000);
 const STRATEGY_IDS = [
   'apex_crypto_scalper',
   'perp_polymarket_hedge',
+  'cross_asset_lead_lag',
+  'funding_carry_arb',
+  'pre_res_gamma_scalp',
   'btc_latency_scalp',
   'clob_market_maker',
   'yes_no_parity_arb',
@@ -337,9 +340,45 @@ async function startServer(): Promise<void> {
       .max(120)
       .regex(/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._:-]+$/)
       .optional(),
+    ensembleCriticEnabled: z.boolean().optional(),
+    criticModel: z
+      .string()
+      .min(3)
+      .max(120)
+      .regex(/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._:-]+$/)
+      .optional(),
     autoLearnEveryNTrades: z.number().min(0).max(100).optional(),
     autoApplyGuardrails: z.boolean().optional(),
     autoApplyReworks: z.boolean().optional(),
+    autoPromoteTournamentWinners: z.boolean().optional(),
+    tournamentMinShadowTrades: z.number().min(4).max(60).optional(),
+  });
+
+  const routerConfigSchema = z.object({
+    makerFirstEnabled: z.boolean().optional(),
+    postOnlyCancelMs: z.number().min(150).max(5000).optional(),
+    urgencyEdgeThresholdPct: z.number().min(0.008).max(0.15).optional(),
+    makerRebateBps: z.number().min(0).max(25).optional(),
+    takerFeeBps: z.number().min(0).max(50).optional(),
+    adverseSpotMoveCancelBps: z.number().min(1.5).max(40).optional(),
+  });
+
+  app.patch('/api/router/config', (req, res) => {
+    const parsed = routerConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid Smart Order Router settings' });
+      return;
+    }
+    const routerConfig = engine.updateRouterConfig(parsed.data);
+    broadcastState();
+    res.json({ ok: true, routerConfig });
+  });
+
+  app.post('/api/persistence/flush', async (_req, res) => {
+    engine.persistence.markDirty();
+    await engine.persistence.flushAsync();
+    broadcastState();
+    res.json({ ok: true, persistence: engine.persistence.getStatus() });
   });
 
   const guardrailToggleSchema = z.object({

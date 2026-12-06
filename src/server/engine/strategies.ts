@@ -67,6 +67,72 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     },
   },
   {
+    id: 'cross_asset_lead_lag',
+    name: 'Cross-Asset Lead-Lag Scalper (BTC → ETH/SOL)',
+    shortName: 'Lead-Lag Arb',
+    category: 'Cross-Asset Lead-Lag',
+    origin: 'Cross-Asset Quant',
+    description:
+      'Captures 300–1500ms repricing lag when BTC breaks out with strong CVD & perp basis while ETH-PERP, SOL-PERP, and lagging crypto Polymarket contracts have not yet caught up.',
+    enabled: true,
+    maxAllocationUsd: 460,
+    minEdgePct: 0.01,
+    cooldownSec: 12,
+    maxSpreadBps: 380,
+    kellyMultiplier: 0.26,
+    tripleBarrier: {
+      takeProfitPct: 0.044,
+      stopLossPct: 0.022,
+      trailingActivationPct: 0.018,
+      trailingDeltaPct: 0.008,
+      timeLimitSec: 75,
+    },
+  },
+  {
+    id: 'funding_carry_arb',
+    name: 'Volatility-Regime Funding Carry & Crowding Fade',
+    shortName: 'Funding Carry',
+    category: 'Funding Carry',
+    origin: 'Funding Carry Desk',
+    description:
+      'Harvests extreme perpetual funding APR (> +30% or < -20%) via delta-neutral carry positions while fading overcrowded retail positioning on Polymarket binaries.',
+    enabled: true,
+    maxAllocationUsd: 420,
+    minEdgePct: 0.009,
+    cooldownSec: 22,
+    maxSpreadBps: 420,
+    kellyMultiplier: 0.22,
+    tripleBarrier: {
+      takeProfitPct: 0.036,
+      stopLossPct: 0.021,
+      trailingActivationPct: 0.015,
+      trailingDeltaPct: 0.007,
+      timeLimitSec: 140,
+    },
+  },
+  {
+    id: 'pre_res_gamma_scalp',
+    name: 'Polymarket Pre-Resolution Gamma Scalper (Final 90s)',
+    shortName: 'Gamma Sniper',
+    category: 'Pre-Resolution Gamma',
+    origin: 'Gamma Microstructure',
+    description:
+      'Activates exclusively in the final 12–90 seconds of 5m/15m BTC windows when binary gamma explodes near priceToBeat, firing only on confirmed CVD + velocity crossings.',
+    enabled: true,
+    maxAllocationUsd: 480,
+    minEdgePct: 0.016,
+    cooldownSec: 9,
+    maxSpreadBps: 440,
+    kellyMultiplier: 0.28,
+    tripleBarrier: {
+      takeProfitPct: 0.085,
+      stopLossPct: 0.032,
+      trailingActivationPct: 0.028,
+      trailingDeltaPct: 0.012,
+      timeLimitSec: 55,
+    },
+  },
+  {
     id: 'btc_latency_scalp',
     name: 'BTC 5m/15m Latency Scalp',
     shortName: 'BTC Latency',
@@ -257,8 +323,9 @@ export function evaluateStrategyControllers(params: {
   catalysts: NewsCatalystEvent[];
   apex?: ApexSignalState;
   btcPerp?: PerpMarketSnapshot;
+  perpMarkets?: PerpMarketSnapshot[];
 }): ControllerIntent[] {
-  const { strategies, btc, markets, catalysts, apex, btcPerp } = params;
+  const { strategies, btc, markets, catalysts, apex, btcPerp, perpMarkets = [] } = params;
   const intents: ControllerIntent[] = [];
   const now = Date.now();
   const ind = btc.indicators;
@@ -584,6 +651,116 @@ export function evaluateStrategyControllers(params: {
               summary: `Hummingbot Grid Strike leg triggered on ${extremeLow ? 'lower' : 'upper'} Bollinger extreme (%B ${(ind.bbPercentB * 100).toFixed(0)}%, RSI ${ind.rsi14.toFixed(1)}) fading overshoot back toward fair mean.`,
             });
           }
+        }
+      }
+    }
+
+    // 9. Cross-Asset Lead-Lag Scalper (BTC Perp/Spot Impulse -> Lagging Crypto Markets & 15m Window)
+    if (strat.id === 'cross_asset_lead_lag' && btcPerp && apex) {
+      const ethPerp = perpMarkets.find((p) => p.symbol === 'ETH-PERP');
+      const solPerp = perpMarkets.find((p) => p.symbol === 'SOL-PERP');
+      const btcImpulse = Math.abs(btcPerp.cvd10sUsd) >= 45_000 && Math.abs(btc.velocityPerSec) >= 5.5;
+      const basisLeadBps =
+        ethPerp && solPerp
+          ? btcPerp.basisBps - (ethPerp.basisBps + solPerp.basisBps) / 2
+          : btcPerp.basisBps;
+
+      if (btcImpulse && Math.abs(basisLeadBps) >= 1.2) {
+        const buyYes = btcPerp.cvd10sUsd > 0 && btc.velocityPerSec > 0;
+        // Prefer lagging crypto event contract or 15m BTC contract (which reprices slower than 5m)
+        const target =
+          markets.find((m) => m.category === 'Crypto Event' && m.spreadBps <= strat.maxSpreadBps) ??
+          btc15m ??
+          btc5m;
+        if (target && target.secondsRemaining > 22) {
+          const entry = buyYes ? target.yesAsk : target.noAsk;
+          const baseProb = buyYes ? target.modelUpProb : 1 - target.modelUpProb;
+          const leadBoost = Math.min(0.055, Math.abs(basisLeadBps) * 0.008 + Math.abs(btc.velocityPerSec) * 0.0012);
+          const modelSideProb = Math.min(0.95, baseProb + leadBoost);
+          const rawEdge = modelSideProb - entry;
+          const netEdge = rawEdge - MODELED_FEE_PCT;
+          if (rawEdge > 0.006) {
+            intents.push({
+              controllerId: strat.id,
+              marketId: target.id,
+              action: buyYes ? 'BUY_YES' : 'BUY_NO',
+              side: buyYes ? 'YES' : 'NO',
+              entryPrice: entry,
+              modelProb: modelSideProb,
+              marketImpliedProb: entry,
+              rawEdgePct: rawEdge,
+              netEdgePct: netEdge,
+              summary: `Cross-Asset Lead-Lag: BTC 10s CVD ${btcPerp.cvd10sUsd >= 0 ? '+' : '-'}$${Math.round(Math.abs(btcPerp.cvd10sUsd) / 1000)}k leading ETH/SOL basis by ${basisLeadBps >= 0 ? '+' : ''}${basisLeadBps.toFixed(2)} bps — front-running lagging ${target.category} repricing.`,
+            });
+          }
+        }
+      }
+    }
+
+    // 10. Volatility-Regime Funding Rate Carry & Crowding Fade
+    if (strat.id === 'funding_carry_arb' && btcPerp && btc15m && btc15m.secondsRemaining > 45) {
+      const extremeFunding = Math.abs(btcPerp.fundingAprPct) >= 24 || Math.abs(btcPerp.basisBps) >= 6.5;
+      if (extremeFunding) {
+        // Crowded positive funding (>+24% APR) biases contrarian NO fade when RSI is extended; deeply negative biases YES
+        const fadeShort = btcPerp.fundingAprPct > 24 || (btcPerp.basisBps > 6.5 && ind.rsi14 > 60);
+        const fadeLong = btcPerp.fundingAprPct < -18 || (btcPerp.basisBps < -6.5 && ind.rsi14 < 40);
+        if (fadeShort || fadeLong) {
+          const buyYes = fadeLong;
+          const entry = buyYes ? btc15m.yesAsk : btc15m.noAsk;
+          const crowdingBoost = Math.min(0.048, Math.abs(btcPerp.fundingAprPct) * 0.0007 + Math.abs(btcPerp.basisBps) * 0.0025);
+          const modelSideProb = Math.min(0.94, (buyYes ? btc15m.modelUpProb : 1 - btc15m.modelUpProb) + crowdingBoost);
+          const rawEdge = modelSideProb - entry;
+          const netEdge = rawEdge - MODELED_FEE_PCT;
+          if (rawEdge > 0.005) {
+            intents.push({
+              controllerId: strat.id,
+              marketId: btc15m.id,
+              action: buyYes ? 'BUY_YES' : 'BUY_NO',
+              side: buyYes ? 'YES' : 'NO',
+              entryPrice: entry,
+              modelProb: modelSideProb,
+              marketImpliedProb: entry,
+              rawEdgePct: rawEdge,
+              netEdgePct: netEdge,
+              summary: `Funding Carry Fade: BTC-PERP funding ${btcPerp.fundingAprPct >= 0 ? '+' : ''}${btcPerp.fundingAprPct.toFixed(1)}% APR (basis ${btcPerp.basisBps.toFixed(1)} bps) signals overcrowded ${fadeShort ? 'longs' : 'shorts'} — paired with delta-neutral carry.`,
+            });
+          }
+        }
+      }
+    }
+
+    // 11. Polymarket Pre-Resolution Gamma Scalper (Final 12s–90s near priceToBeat)
+    if (strat.id === 'pre_res_gamma_scalp' && btcPerp) {
+      for (const m of [btc5m, btc15m]) {
+        if (!m || m.priceToBeat <= 0) continue;
+        if (m.secondsRemaining < 12 || m.secondsRemaining > 92) continue;
+        const distPct = Math.abs(btc.medianPrice - m.priceToBeat) / Math.max(1, btc.medianPrice);
+        if (distPct > 0.0018) continue; // Only fire inside the high-gamma pin zone (< 18 bps from strike)
+
+        const cvdBull = btcPerp.cvd10sUsd > 22_000 && btc.velocityPerSec > 2.2;
+        const cvdBear = btcPerp.cvd10sUsd < -22_000 && btc.velocityPerSec < -2.2;
+        if (!cvdBull && !cvdBear) continue;
+
+        const buyYes = cvdBull;
+        const entry = buyYes ? m.yesAsk : m.noAsk;
+        const gammaUrgency = (92 - m.secondsRemaining) / 92; // 0..1 higher closer to resolution
+        const gammaBoost = Math.min(0.095, 0.03 + gammaUrgency * 0.055);
+        const modelSideProb = Math.min(0.96, (buyYes ? m.modelUpProb : 1 - m.modelUpProb) + gammaBoost);
+        const rawEdge = modelSideProb - entry;
+        const netEdge = rawEdge - MODELED_FEE_PCT;
+        if (rawEdge > 0.01) {
+          intents.push({
+            controllerId: strat.id,
+            marketId: m.id,
+            action: buyYes ? 'BUY_YES' : 'BUY_NO',
+            side: buyYes ? 'YES' : 'NO',
+            entryPrice: entry,
+            modelProb: modelSideProb,
+            marketImpliedProb: entry,
+            rawEdgePct: rawEdge,
+            netEdgePct: netEdge,
+            summary: `Pre-Res Gamma Pin (${m.secondsRemaining}s left, ${(distPct * 10000).toFixed(1)} bps from strike): confirmed CVD ${btcPerp.cvd10sUsd >= 0 ? '+' : '-'}$${Math.round(Math.abs(btcPerp.cvd10sUsd) / 1000)}k + velocity ${btc.velocityPerSec >= 0 ? '+' : ''}${btc.velocityPerSec.toFixed(1)}/s crossing strike.`,
+          });
         }
       }
     }

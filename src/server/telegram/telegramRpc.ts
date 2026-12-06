@@ -15,6 +15,14 @@ const STRATEGY_ALIASES: Record<string, StrategyId> = {
   perp: 'perp_polymarket_hedge',
   hedge: 'perp_polymarket_hedge',
   perp_polymarket_hedge: 'perp_polymarket_hedge',
+  leadlag: 'cross_asset_lead_lag',
+  lead: 'cross_asset_lead_lag',
+  cross_asset_lead_lag: 'cross_asset_lead_lag',
+  carry: 'funding_carry_arb',
+  funding: 'funding_carry_arb',
+  funding_carry_arb: 'funding_carry_arb',
+  gamma: 'pre_res_gamma_scalp',
+  pre_res_gamma_scalp: 'pre_res_gamma_scalp',
   btc: 'btc_latency_scalp',
   scalp: 'btc_latency_scalp',
   btc_latency_scalp: 'btc_latency_scalp',
@@ -520,7 +528,7 @@ export class TelegramRpcService {
             return `${s.enabled ? '[ON ]' : '[OFF]'} ${s.shortName.padEnd(13)} (${s.origin}) · Edge>=${(s.minEdgePct * 100).toFixed(1)}% · Open:${m.activeExecutors}`;
           }),
         ].join('\n');
-        // Interactive inline toggle deck for all 10 strategies
+        // Interactive inline toggle deck for all 13 strategies
         const aliasMap: Record<StrategyId, string> = {
           apex_crypto_scalper: 'apex',
           perp_polymarket_hedge: 'perp',
@@ -532,6 +540,9 @@ export class TelegramRpcService {
           hb_macd_bb_v1: 'macd',
           ft_supertrend_rsi: 'supertrend',
           hb_grid_strike: 'grid',
+          cross_asset_lead_lag: 'leadlag',
+          funding_carry_arb: 'carry',
+          pre_res_gamma_scalp: 'gamma',
         };
         const buttons: TelegramInlineButton[] = snap.strategies.map((s) => ({
           label: `${s.enabled ? 'Disable' : 'Enable'} ${s.shortName}`,
@@ -539,10 +550,11 @@ export class TelegramRpcService {
           tone: s.enabled ? 'positive' : 'default',
         }));
         inlineKeyboard = [
-          buttons.slice(0, 2),
-          buttons.slice(2, 5),
-          buttons.slice(5, 8),
-          buttons.slice(8, 10),
+          buttons.slice(0, 3),
+          buttons.slice(3, 6),
+          buttons.slice(6, 9),
+          buttons.slice(9, 11),
+          buttons.slice(11, 13),
         ];
         break;
       }
@@ -550,7 +562,7 @@ export class TelegramRpcService {
       case '/toggle': {
         const key = STRATEGY_ALIASES[arg.toLowerCase()];
         if (!key) {
-          reply = 'Usage: /toggle <apex|perp|btc|pmm|xemm|ofi|news|macd|supertrend|grid>';
+          reply = 'Usage: /toggle <apex|perp|btc|pmm|xemm|ofi|news|macd|supertrend|grid|leadlag|carry|gamma>';
           inlineKeyboard = [[{ label: 'Open Strategy Toggle Deck', command: '/strategies', tone: 'accent' }]];
           break;
         }
@@ -946,8 +958,28 @@ export class TelegramRpcService {
         break;
       }
 
+      case '/router': {
+        const eq = snap.executionQuality;
+        const rc = snap.routerConfig;
+        reply = [
+          `SMART ORDER ROUTER & EXECUTION QUALITY`,
+          `Mode: ${rc.makerFirstEnabled ? 'MAKER-FIRST POST-ONLY' : 'IOC TAKER'} · Cancel TTL: ${rc.postOnlyCancelMs}ms`,
+          `Maker Fill Rate: ${eq.makerFillRatePct.toFixed(1)}% (${eq.makerOrdersFilled} filled / ${eq.makerCancelledAdverse} adverse cancels)`,
+          `Avg Slippage: ${eq.avgSlippageBps >= 0 ? '+' : ''}${eq.avgSlippageBps.toFixed(1)} bps (Maker ${eq.avgMakerSlippageBps.toFixed(1)} vs Taker ${eq.avgTakerSlippageBps.toFixed(1)})`,
+          `Maker Rebates Earned: +$${eq.totalMakerRebatesUsd.toFixed(2)} · Net Fee Savings: +$${eq.netFeeSavingsUsd.toFixed(2)}`,
+          `CLOB L2 WebSocket: ${eq.l2WsUpdatesPerSec.toFixed(1)} upd/s across ${eq.l2WsSubscribedAssets} live asset(s)`,
+        ].join('\n');
+        inlineKeyboard = [
+          [
+            { label: 'AI Learning (/learn)', command: '/learn', tone: 'accent' },
+            { label: 'Apex Score (/apex)', command: '/apex', tone: 'default' },
+          ],
+        ];
+        break;
+      }
+
       case '/version': {
-        reply = `PolyPulse HFT Engine · Apex Quant + Perpetuals + AI Learning Lab + Hummingbot V2 + Freqtrade · 10 Controllers · Uptime ${e.uptimeSec}s`;
+        reply = `PolyPulse HFT Engine · 13 Controllers + Maker-First Router + CLOB L2 WS + Shadow Tournament AI · Uptime ${e.uptimeSec}s`;
         break;
       }
 
@@ -1065,6 +1097,7 @@ export class TelegramRpcService {
     const commands = [
       { command: 'apex', description: 'Flagship Apex 6-Factor Crypto Scalper score & regime' },
       { command: 'learn', description: 'AI Learning post-mortem, mistake guardrails & /learn run' },
+      { command: 'router', description: 'Maker-First Post-Only fill rate, slippage, rebates & L2 WS' },
       { command: 'perp', description: 'Perpetuals desk: BTC/ETH/SOL marks, funding, delta & positions' },
       { command: 'perplong', description: 'Open isolated perp long (e.g. /perplong BTC 8 250)' },
       { command: 'perpshort', description: 'Open isolated perp short (e.g. /perpshort BTC 8 250)' },

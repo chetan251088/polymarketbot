@@ -3,6 +3,9 @@ export type EngineMode = 'paper' | 'stop_entry' | 'halted';
 export type StrategyId =
   | 'apex_crypto_scalper'
   | 'perp_polymarket_hedge'
+  | 'cross_asset_lead_lag'
+  | 'funding_carry_arb'
+  | 'pre_res_gamma_scalp'
   | 'btc_latency_scalp'
   | 'clob_market_maker'
   | 'yes_no_parity_arb'
@@ -27,6 +30,9 @@ export interface StrategyControllerConfig {
   category:
     | 'Flagship Scalper'
     | 'Perpetual + Binary'
+    | 'Cross-Asset Lead-Lag'
+    | 'Funding Carry'
+    | 'Pre-Resolution Gamma'
     | 'Directional HFT'
     | 'Market Making'
     | 'Arbitrage'
@@ -37,6 +43,9 @@ export interface StrategyControllerConfig {
   origin:
     | 'Apex Quant Engine'
     | 'Perp + Polymarket'
+    | 'Cross-Asset Quant'
+    | 'Funding Carry Desk'
+    | 'Gamma Microstructure'
     | 'Upgraded Repo'
     | 'Hummingbot V2'
     | 'Freqtrade Core'
@@ -76,7 +85,8 @@ export type FeedId =
   | 'bybit'
   | 'binance_perp'
   | 'polymarket_gamma'
-  | 'polymarket_clob';
+  | 'polymarket_clob'
+  | 'polymarket_clob_ws';
 
 export interface FeedSourceStatus {
   id: FeedId;
@@ -224,6 +234,11 @@ export interface PositionExecutorRecord {
   closeReason: string | null;
   tripleBarrier: TripleBarrierConfig;
   trailingStopPrice: number | null;
+  orderType?: 'MAKER_POST_ONLY' | 'TAKER_IOC';
+  expectedEntryPrice?: number;
+  slippageBps?: number;
+  executionLatencyUs?: number;
+  feeOrRebateUsd?: number;
 }
 
 export interface ProtectionRulesConfig {
@@ -480,13 +495,78 @@ export type GuardrailMetricKey =
   | 'bbWidthBps'
   | 'feedSpreadBps';
 
+export type CriticVerdict = 'APPROVED' | 'CAUTION' | 'REJECTED' | 'SKIPPED';
+
+export type OrderExecutionType = 'MAKER_POST_ONLY' | 'TAKER_IOC';
+
+export interface SmartOrderRouterConfig {
+  makerFirstEnabled: boolean;
+  postOnlyCancelMs: number;          // Auto-cancel unfilled post-only quote after N ms (e.g. 500ms)
+  urgencyEdgeThresholdPct: number;   // Edges >= this route IOC Taker immediately (e.g. 0.032 = 3.2%)
+  makerRebateBps: number;            // Modeled Polymarket maker rebate (+5 bps)
+  takerFeeBps: number;               // Modeled taker fee (-15 bps)
+  adverseSpotMoveCancelBps: number;  // Auto-cancel if spot moves against quote by > N bps
+}
+
+export interface PendingMakerOrder {
+  id: string;
+  controllerId: StrategyId;
+  controllerName: string;
+  marketId: string;
+  marketQuestion: string;
+  side: 'YES' | 'NO';
+  limitPrice: number;
+  expectedMid: number;
+  sizeUsd: number;
+  netEdgePct: number;
+  modelProb: number;
+  placedAt: number;
+  expiresAt: number;
+  btcAnchorPrice: number;
+  status: 'RESTING' | 'FILLED' | 'CANCELLED_ADVERSE' | 'CANCELLED_TIMEOUT';
+}
+
+export interface ExecutionQualityMetrics {
+  totalOrdersRouted: number;
+  makerOrdersSubmitted: number;
+  makerOrdersFilled: number;
+  makerCancelledAdverse: number;
+  makerCancelledTimeout: number;
+  takerOrdersFilled: number;
+  makerFillRatePct: number;
+  avgSlippageBps: number;
+  avgMakerSlippageBps: number;
+  avgTakerSlippageBps: number;
+  avgExecutionLatencyUs: number;
+  totalMakerRebatesUsd: number;
+  totalTakerFeesUsd: number;
+  netFeeSavingsUsd: number;
+  l2WsUpdatesPerSec: number;
+  l2WsSubscribedAssets: number;
+}
+
+export interface PersistenceStatus {
+  enabled: boolean;
+  filePath: string;
+  loadedFromDisk: boolean;
+  restoredJournalCount: number;
+  restoredGuardrailsCount: number;
+  restoredStrategiesCount: number;
+  lastSavedAt: number | null;
+  saveCount: number;
+}
+
 export interface LearningConfig {
   provider: AiProviderId;
   openRouterModel: string;
   geminiModel: string;
-  autoLearnEveryNTrades: number;   // 0 = manual only, else trigger async cycle every N closed trades
-  autoApplyGuardrails: boolean;    // automatically enable newly synthesized high-confidence guardrails
-  autoApplyReworks: boolean;       // automatically apply parameter reworks with positive counterfactual replay
+  ensembleCriticEnabled: boolean;    // Stage-2 adversarial Risk Critic pass to reject overfit rules
+  criticModel: string;               // OpenRouter critic model (e.g. deepseek/deepseek-r1)
+  autoLearnEveryNTrades: number;     // 0 = manual only, else trigger async cycle every N closed trades
+  autoApplyGuardrails: boolean;      // automatically enable newly synthesized high-confidence guardrails
+  autoApplyReworks: boolean;         // automatically apply parameter reworks with positive counterfactual replay
+  autoPromoteTournamentWinners: boolean; // auto-graduate Walk-Forward Shadow Tournament winners
+  tournamentMinShadowTrades: number; // e.g. 10 live shadow trades required for qualification
 }
 
 export interface TradeJournalEntry {
@@ -510,7 +590,16 @@ export interface TradeJournalEntry {
     | 'TIME_DECAY'
     | 'TOXIC_ADVERSE'
     | 'SPREAD_DRAG'
+    | 'SLIPPAGE_BLEED'
     | 'WHIPSAW';
+  execution?: {
+    orderType: OrderExecutionType;
+    expectedPrice: number;
+    actualFillPrice: number;
+    slippageBps: number;
+    executionLatencyUs: number;
+    feeOrRebateUsd: number;
+  };
   entrySnapshot: {
     btcSpot: number;
     velocityPerSec: number;
@@ -560,6 +649,9 @@ export interface MistakeGuardrailRule {
   replayLossesAvoided: number;
   replayWinsBlocked: number;
   estimatedPnlImpactUsd: number;
+  criticVerdict?: CriticVerdict;
+  criticScore?: number;
+  criticNote?: string;
   createdAt: number;
 }
 
@@ -581,6 +673,9 @@ export interface StrategyReworkProposal {
   estimatedPnlDeltaUsd: number;
   patch: StrategyReworkPatch;
   previousConfig?: StrategyReworkPatch;
+  criticVerdict?: CriticVerdict;
+  criticScore?: number;
+  criticNote?: string;
   status: 'PENDING' | 'APPLIED' | 'ROLLED_BACK' | 'DISMISSED';
   createdAt: number;
   appliedAt: number | null;
@@ -591,6 +686,12 @@ export interface DynamicStrategyRuleCondition {
   op: '>' | '<';
   threshold: number;
 }
+
+export type ShadowTournamentStatus =
+  | 'QUALIFYING'
+  | 'READY_TO_PROMOTE'
+  | 'PROMOTED_LIVE'
+  | 'ELIMINATED';
 
 export interface AiDynamicStrategy {
   id: string;
@@ -604,12 +705,20 @@ export interface AiDynamicStrategy {
   maxAllocationUsd: number;
   cooldownSec: number;
   tripleBarrier: TripleBarrierConfig;
+  criticVerdict?: CriticVerdict;
+  criticScore?: number;
+  criticNote?: string;
+  tournamentStatus: ShadowTournamentStatus;
   stats: {
     signalsFired: number;
     shadowOpen: number;
     shadowWins: number;
     shadowLosses: number;
     shadowPnlUsd: number;
+    shadowSharpe: number;
+    shadowMaxDrawdownUsd: number;
+    shadowPeakPnlUsd: number;
+    shadowReturnsPct: number[];
     liveTrades: number;
     livePnlUsd: number;
   };
@@ -622,6 +731,8 @@ export interface LearningCycleReport {
   trigger: 'manual' | 'auto' | 'telegram';
   provider: AiProviderId;
   model: string;
+  criticModel?: string | null;
+  criticRejectedCount?: number;
   latencyMs: number;
   tradesAnalyzed: number;
   tracesAnalyzed: number;
@@ -640,6 +751,7 @@ export interface LearningSystemState {
     openRouterConfigured: boolean;
     geminiConfigured: boolean;
     running: boolean;
+    stage: 'idle' | 'proposing' | 'critiquing';
     lastRunAt: number | null;
     lastError: string | null;
     hotLoopBlockingUs: number;
@@ -647,6 +759,7 @@ export interface LearningSystemState {
     totalCyclesRun: number;
     tradesSinceLastCycle: number;
   };
+  persistence: PersistenceStatus;
   availableOpenRouterModels: Array<{ id: string; label: string; tier: string }>;
   journal: TradeJournalEntry[];
   mistakeClusters: MistakeCluster[];
@@ -665,6 +778,9 @@ export interface EngineSnapshot {
   strategyMetrics: Record<StrategyId, StrategyMetrics>;
   activeExecutors: PositionExecutorRecord[];
   closedExecutors: PositionExecutorRecord[];
+  pendingMakerOrders: PendingMakerOrder[];
+  routerConfig: SmartOrderRouterConfig;
+  executionQuality: ExecutionQualityMetrics;
   traces: DecisionTrace[];
   protections: ProtectionRulesConfig;
   locks: ProtectionLock[];

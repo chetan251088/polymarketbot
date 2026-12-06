@@ -3,11 +3,12 @@ import { z } from 'zod';
 import type {
   AggregatedBtcState,
   AiDynamicStrategy,
-  AiProviderId,
   ApexRegime,
   ApexSignalState,
+  CriticVerdict,
   DecisionTrace,
   DynamicStrategyRuleCondition,
+  ExecutionQualityMetrics,
   GuardrailMetricKey,
   LearningConfig,
   LearningCycleReport,
@@ -16,6 +17,7 @@ import type {
   MistakeGuardrailRule,
   PerpMarketSnapshot,
   PerpPositionRecord,
+  PersistenceStatus,
   PolymarketContract,
   PositionExecutorRecord,
   StrategyControllerConfig,
@@ -25,17 +27,18 @@ import type {
   StrategyReworkProposal,
   TradeJournalEntry,
 } from '../../shared/types.ts';
+import type { PersistedMemorySnapshot } from '../storage/persistenceStore.ts';
 
-const MAX_JOURNAL = 240;
+const MAX_JOURNAL = 500;
 const MAX_REPORTS = 20;
-const MAX_GUARDRAILS = 24;
-const MAX_PROPOSALS = 24;
-const MAX_DYNAMIC_STRATEGIES = 12;
+const MAX_GUARDRAILS = 30;
+const MAX_PROPOSALS = 30;
+const MAX_DYNAMIC_STRATEGIES = 16;
 
 export const CURATED_OPENROUTER_MODELS: Array<{ id: string; label: string; tier: string }> = [
   { id: 'anthropic/claude-3.7-sonnet', label: 'Claude 3.7 Sonnet', tier: 'Reasoning Quant' },
-  { id: 'deepseek/deepseek-r1', label: 'DeepSeek R1', tier: 'Deep Analysis' },
-  { id: 'deepseek/deepseek-chat-v3-0324', label: 'DeepSeek V3', tier: 'Fast Quant' },
+  { id: 'deepseek/deepseek-r1', label: 'DeepSeek R1', tier: 'Adversarial Critic' },
+  { id: 'deepseek/deepseek-chat-v3-0324', label: 'DeepSeek V3', tier: 'Fast Proposer' },
   { id: 'openai/o3-mini', label: 'OpenAI o3-mini', tier: 'Math & Calibration' },
   { id: 'openai/gpt-4o', label: 'OpenAI GPT-4o', tier: 'Structured Audit' },
   { id: 'google/gemini-2.5-pro-preview', label: 'Gemini 2.5 Pro (OR)', tier: 'Long Context' },
@@ -64,6 +67,9 @@ const VALID_METRICS: GuardrailMetricKey[] = [
 const VALID_STRATEGY_IDS: StrategyId[] = [
   'apex_crypto_scalper',
   'perp_polymarket_hedge',
+  'cross_asset_lead_lag',
+  'funding_carry_arb',
+  'pre_res_gamma_scalp',
   'btc_latency_scalp',
   'clob_market_maker',
   'yes_no_parity_arb',
@@ -93,6 +99,9 @@ const metricEnum = z.enum([
 const strategyIdEnum = z.enum([
   'apex_crypto_scalper',
   'perp_polymarket_hedge',
+  'cross_asset_lead_lag',
+  'funding_carry_arb',
+  'pre_res_gamma_scalp',
   'btc_latency_scalp',
   'clob_market_maker',
   'yes_no_parity_arb',
@@ -197,6 +206,39 @@ const aiResponseSchema = z.object({
     .default([]),
 });
 
+const criticReviewSchema = z.object({
+  guardrailReviews: z
+    .array(
+      z.object({
+        index: z.number().int().min(0),
+        verdict: z.enum(['APPROVED', 'CAUTION', 'REJECTED']).catch('CAUTION'),
+        score: clampedNum(0, 100).default(65),
+        note: safeStr(240),
+      }),
+    )
+    .default([]),
+  reworkReviews: z
+    .array(
+      z.object({
+        index: z.number().int().min(0),
+        verdict: z.enum(['APPROVED', 'CAUTION', 'REJECTED']).catch('CAUTION'),
+        score: clampedNum(0, 100).default(65),
+        note: safeStr(240),
+      }),
+    )
+    .default([]),
+  strategyReviews: z
+    .array(
+      z.object({
+        index: z.number().int().min(0),
+        verdict: z.enum(['APPROVED', 'CAUTION', 'REJECTED']).catch('CAUTION'),
+        score: clampedNum(0, 100).default(65),
+        note: safeStr(240),
+      }),
+    )
+    .default([]),
+});
+
 export interface HotMetricContext {
   toxicityScore: number;
   spreadBps: number;
@@ -244,10 +286,13 @@ export interface LearningCycleContextProvider {
   getStrategies: () => StrategyControllerConfig[];
   getStrategyMetrics: () => Record<StrategyId, StrategyMetrics>;
   getRecentTraces: () => DecisionTrace[];
+  getExecutionQuality: () => ExecutionQualityMetrics;
+  getPersistenceStatus: () => PersistenceStatus;
   applyStrategyPatch: (
     id: StrategyId,
     patch: StrategyReworkPatch,
   ) => StrategyControllerConfig | null;
+  onDirty: () => void;
   onAlert?: (msg: string) => void;
 }
 
@@ -294,7 +339,12 @@ function extractMetric(metric: GuardrailMetricKey, ctx: HotMetricContext): numbe
   }
 }
 
-function evaluateCondition(metric: GuardrailMetricKey, op: '>' | '<', threshold: number, ctx: HotMetricContext): boolean {
+function evaluateCondition(
+  metric: GuardrailMetricKey,
+  op: '>' | '<',
+  threshold: number,
+  ctx: HotMetricContext,
+): boolean {
   const val = extractMetric(metric, ctx);
   if (!Number.isFinite(val) || !Number.isFinite(threshold)) return false;
   return op === '>' ? val > threshold : val < threshold;
@@ -312,18 +362,31 @@ function extractJsonObject(raw: string): unknown {
   return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
 }
 
+function computeSharpe(returnsPct: number[]): number {
+  if (returnsPct.length < 3) return 0;
+  const mean = returnsPct.reduce((a, b) => a + b, 0) / returnsPct.length;
+  const variance =
+    returnsPct.reduce((s, r) => s + (r - mean) * (r - mean), 0) / returnsPct.length;
+  const std = Math.sqrt(variance);
+  if (std < 0.0001) return mean > 0 ? 3.5 : 0;
+  // Scale per-trade Sharpe by sqrt(N) normalized to a 20-trade session horizon
+  return Math.round(((mean / std) * Math.sqrt(Math.min(25, returnsPct.length))) * 100) / 100;
+}
+
 /**
  * Cold-Plane Asynchronous AI Learning Engine + Atomic Hot-Plane Rule Evaluator.
  *
- * HFT Performance Architecture:
- *  - Hot Plane calls `checkMistakeGuardrails()` and `evaluateDynamicStrategies()` synchronously (<10us).
- *  - ZERO network requests, ZERO JSON serialization, ZERO LLM calls ever run inside the hot tick.
- *  - Closed trade data points are pushed O(1) to the in-memory Trade Journal and analyzed asynchronously
- *    via OpenRouter (any selected model) or Gemini SDK (`gemini-4-hydrogen`) off the hot loop.
+ * Includes:
+ *  - OpenRouter Multi-Model & Gemini Direct support
+ *  - Stage-2 Multi-Model Ensemble Adversarial Risk Critic (rejects overfit rules)
+ *  - Walk-Forward Shadow Tournament (Sharpe, Drawdown & Win-Rate gated auto-promotion)
+ *  - Slippage & Latency Decay Attribution
+ *  - Durable Disk Persistence Hydration & Dirty Hooks (0us Hot-Loop Blocking)
  */
 export class AiLearningEngine {
   private config: LearningConfig;
   private running = false;
+  private stage: 'idle' | 'proposing' | 'critiquing' = 'idle';
   private lastRunAt: number | null = null;
   private lastError: string | null = null;
   private guardrailEvalUs = 1;
@@ -339,8 +402,6 @@ export class AiLearningEngine {
 
   private shadowPositions: ShadowPosition[] = [];
   private lastDynamicFireTs = new Map<string, number>();
-
-  // Entry snapshot cache so we know exact microstructure conditions at entry when a trade closes
   private entrySnapshots = new Map<string, TradeJournalEntry['entrySnapshot']>();
   private ctxProvider: LearningCycleContextProvider | null = null;
 
@@ -356,9 +417,13 @@ export class AiLearningEngine {
       provider: hasOr ? 'openrouter' : hasGemini ? 'gemini' : 'openrouter',
       openRouterModel: defaultOrModel,
       geminiModel: 'gemini-4-hydrogen',
-      autoLearnEveryNTrades: 0, // Safe default: operator-triggered or configurable (e.g. every 8 trades)
+      ensembleCriticEnabled: true,
+      criticModel: 'deepseek/deepseek-r1',
+      autoLearnEveryNTrades: 0,
       autoApplyGuardrails: false,
       autoApplyReworks: false,
+      autoPromoteTournamentWinners: true,
+      tournamentMinShadowTrades: 10,
     };
   }
 
@@ -366,11 +431,56 @@ export class AiLearningEngine {
     this.ctxProvider = provider;
   }
 
+  public hydrateFromDisk(saved: PersistedMemorySnapshot): void {
+    if (saved.learningConfig) {
+      this.updateConfig(saved.learningConfig, false);
+    }
+    this.journal = saved.journal.slice(0, MAX_JOURNAL);
+    this.guardrails = saved.guardrails.slice(0, MAX_GUARDRAILS);
+    this.proposals = saved.proposals.slice(0, MAX_PROPOSALS);
+    this.dynamicStrategies = saved.dynamicStrategies.slice(0, MAX_DYNAMIC_STRATEGIES).map((s) => ({
+      ...s,
+      tournamentStatus: s.tournamentStatus ?? (s.shadowOnly ? 'QUALIFYING' : 'PROMOTED_LIVE'),
+      stats: {
+        signalsFired: s.stats?.signalsFired ?? 0,
+        shadowOpen: 0, // Reset open transient shadow slots on restart
+        shadowWins: s.stats?.shadowWins ?? 0,
+        shadowLosses: s.stats?.shadowLosses ?? 0,
+        shadowPnlUsd: s.stats?.shadowPnlUsd ?? 0,
+        shadowSharpe: s.stats?.shadowSharpe ?? 0,
+        shadowMaxDrawdownUsd: s.stats?.shadowMaxDrawdownUsd ?? 0,
+        shadowPeakPnlUsd: s.stats?.shadowPeakPnlUsd ?? 0,
+        shadowReturnsPct: Array.isArray(s.stats?.shadowReturnsPct) ? s.stats.shadowReturnsPct : [],
+        liveTrades: s.stats?.liveTrades ?? 0,
+        livePnlUsd: s.stats?.livePnlUsd ?? 0,
+      },
+    }));
+    this.reports = saved.reports.slice(0, MAX_REPORTS);
+    this.totalCyclesRun = this.reports.length;
+    this.lastRunAt = this.reports[0]?.timestamp ?? null;
+    this.recomputeMistakeClusters();
+    this.refreshGuardrailReplayScores();
+  }
+
+  public exportForPersistence(): Pick<
+    PersistedMemorySnapshot,
+    'learningConfig' | 'journal' | 'guardrails' | 'proposals' | 'dynamicStrategies' | 'reports'
+  > {
+    return {
+      learningConfig: { ...this.config },
+      journal: this.journal.slice(0, MAX_JOURNAL),
+      guardrails: this.guardrails.slice(0, MAX_GUARDRAILS),
+      proposals: this.proposals.slice(0, MAX_PROPOSALS),
+      dynamicStrategies: this.dynamicStrategies.slice(0, MAX_DYNAMIC_STRATEGIES),
+      reports: this.reports.slice(0, MAX_REPORTS),
+    };
+  }
+
   public getConfig(): LearningConfig {
     return { ...this.config };
   }
 
-  public updateConfig(patch: Partial<LearningConfig>): LearningConfig {
+  public updateConfig(patch: Partial<LearningConfig>, markDirty = true): LearningConfig {
     if (patch.provider === 'openrouter' || patch.provider === 'gemini') {
       this.config.provider = patch.provider;
     }
@@ -379,6 +489,15 @@ export class AiLearningEngine {
       if (OPENROUTER_MODEL_REGEX.test(cleaned)) {
         this.config.openRouterModel = cleaned;
       }
+    }
+    if (typeof patch.criticModel === 'string') {
+      const cleaned = patch.criticModel.trim();
+      if (OPENROUTER_MODEL_REGEX.test(cleaned)) {
+        this.config.criticModel = cleaned;
+      }
+    }
+    if (typeof patch.ensembleCriticEnabled === 'boolean') {
+      this.config.ensembleCriticEnabled = patch.ensembleCriticEnabled;
     }
     if (typeof patch.autoLearnEveryNTrades === 'number') {
       this.config.autoLearnEveryNTrades = clamp(Math.round(patch.autoLearnEveryNTrades), 0, 100);
@@ -389,13 +508,21 @@ export class AiLearningEngine {
     if (typeof patch.autoApplyReworks === 'boolean') {
       this.config.autoApplyReworks = patch.autoApplyReworks;
     }
+    if (typeof patch.autoPromoteTournamentWinners === 'boolean') {
+      this.config.autoPromoteTournamentWinners = patch.autoPromoteTournamentWinners;
+    }
+    if (typeof patch.tournamentMinShadowTrades === 'number') {
+      this.config.tournamentMinShadowTrades = clamp(
+        Math.round(patch.tournamentMinShadowTrades),
+        4,
+        60,
+      );
+    }
     this.lastError = null;
+    if (markDirty) this.ctxProvider?.onDirty();
     return this.getConfig();
   }
 
-  /**
-   * O(1) synchronous capture of entry microstructure conditions when a position opens.
-   */
   public captureEntrySnapshot(
     positionId: string,
     params: {
@@ -428,9 +555,6 @@ export class AiLearningEngine {
     }
   }
 
-  /**
-   * O(1) Hot-Plane friendly hook called when a Polymarket executor closes.
-   */
   public recordClosedPolymarket(
     exec: PositionExecutorRecord,
     fallbackCtx: {
@@ -462,6 +586,7 @@ export class AiLearningEngine {
     const pnlPct = exec.sizeUsd > 0 ? (pnlUsd / exec.sizeUsd) * 100 : 0;
     const holdSec = Math.max(1, Math.round(((exec.closedAt ?? Date.now()) - exec.openedAt) / 1000));
     const closeReason = exec.closeReason ?? 'Closed';
+    const slippageBps = exec.slippageBps ?? 0;
 
     const entry: TradeJournalEntry = {
       id: `jr-${exec.id}`,
@@ -478,7 +603,15 @@ export class AiLearningEngine {
       pnlPct: Math.round(pnlPct * 100) / 100,
       holdSec,
       closeReason,
-      outcomeTag: this.classifyOutcome(pnlUsd, closeReason, snap, holdSec),
+      outcomeTag: this.classifyOutcome(pnlUsd, closeReason, snap, holdSec, slippageBps),
+      execution: {
+        orderType: exec.orderType ?? 'TAKER_IOC',
+        expectedPrice: exec.expectedEntryPrice ?? exec.entryPrice,
+        actualFillPrice: exec.entryPrice,
+        slippageBps,
+        executionLatencyUs: exec.executionLatencyUs ?? 120,
+        feeOrRebateUsd: exec.feeOrRebateUsd ?? -(Math.round(exec.sizeUsd * 0.0015 * 100) / 100),
+      },
       entrySnapshot: snap,
       operatorNote: '',
     };
@@ -486,9 +619,6 @@ export class AiLearningEngine {
     this.pushJournalEntry(entry);
   }
 
-  /**
-   * O(1) Hot-Plane friendly hook called when a Perpetual Futures position closes.
-   */
   public recordClosedPerp(
     pos: PerpPositionRecord,
     fallbackCtx: {
@@ -540,7 +670,15 @@ export class AiLearningEngine {
       pnlPct: Math.round(pnlPct * 100) / 100,
       holdSec,
       closeReason,
-      outcomeTag: this.classifyOutcome(pnlUsd, closeReason, snap, holdSec),
+      outcomeTag: this.classifyOutcome(pnlUsd, closeReason, snap, holdSec, 3),
+      execution: {
+        orderType: 'TAKER_IOC',
+        expectedPrice: pos.entryPrice,
+        actualFillPrice: pos.entryPrice,
+        slippageBps: 3,
+        executionLatencyUs: 95,
+        feeOrRebateUsd: -(Math.round(pos.notionalUsd * 0.0004 * 100) / 100),
+      },
       entrySnapshot: snap,
       operatorNote: '',
     };
@@ -553,8 +691,10 @@ export class AiLearningEngine {
     closeReason: string,
     snap: TradeJournalEntry['entrySnapshot'],
     holdSec: number,
+    slippageBps: number,
   ): TradeJournalEntry['outcomeTag'] {
     if (pnlUsd >= 0) return 'WIN';
+    if (slippageBps >= 35) return 'SLIPPAGE_BLEED';
     const lower = closeReason.toLowerCase();
     if (snap.toxicityScore >= 0.58) return 'TOXIC_ADVERSE';
     if (snap.spreadBps >= 260) return 'SPREAD_DRAG';
@@ -569,8 +709,8 @@ export class AiLearningEngine {
     this.journal.unshift(entry);
     if (this.journal.length > MAX_JOURNAL) this.journal.pop();
     this.tradesSinceLastCycle += 1;
+    this.ctxProvider?.onDirty();
 
-    // Recompute deterministic mistake clusters off the critical path via setImmediate
     setImmediate(() => {
       this.recomputeMistakeClusters();
       this.refreshGuardrailReplayScores();
@@ -588,12 +728,12 @@ export class AiLearningEngine {
     const entry = this.journal.find((j) => j.id === journalId);
     if (!entry) return null;
     entry.operatorNote = note.trim().slice(0, 280);
+    this.ctxProvider?.onDirty();
     return { ...entry };
   }
 
   /**
-   * HOT PLANE (<5µs): Pure synchronous numeric check of active anti-repeat Mistake Guardrails.
-   * ZERO I/O, ZERO allocations on pass path.
+   * HOT PLANE (<5us): Pure synchronous numeric check of active anti-repeat Mistake Guardrails.
    */
   public checkMistakeGuardrails(
     strategyId: StrategyId,
@@ -625,8 +765,8 @@ export class AiLearningEngine {
   }
 
   /**
-   * HOT PLANE (<10µs): Evaluates AI-created declarative strategies (zero eval()) in both
-   * Shadow Sandbox mode and Live Paper mode.
+   * HOT PLANE (<10us): Evaluates AI-created declarative strategies in Walk-Forward Shadow Tournament
+   * and Live Paper modes, auto-graduating winners and pruning chronic losers.
    */
   public evaluateDynamicStrategiesHot(params: {
     now: number;
@@ -638,7 +778,7 @@ export class AiLearningEngine {
     const { now, btc, apex, btcPerp, markets } = params;
     const liveIntents: DynamicStrategyHotIntent[] = [];
 
-    // 1. Mark-to-market active shadow positions
+    // 1. Mark-to-market active shadow positions + update Walk-Forward Tournament metrics
     for (let i = this.shadowPositions.length - 1; i >= 0; i -= 1) {
       const sp = this.shadowPositions[i];
       const market = markets.find((m) => m.id === sp.marketId);
@@ -668,11 +808,28 @@ export class AiLearningEngine {
 
       if (hitExit) {
         const shares = sp.sizeUsd / Math.max(0.03, sp.entryPrice);
-        const pnlUsd = Math.round(((mark - sp.entryPrice) * shares - sp.sizeUsd * 0.0015) * 100) / 100;
+        const pnlUsd =
+          Math.round(((mark - sp.entryPrice) * shares - sp.sizeUsd * 0.001) * 100) / 100;
+        const retPct = Math.round((pnlUsd / Math.max(1, sp.sizeUsd)) * 10000) / 100;
+
         strat.stats.shadowOpen = Math.max(0, strat.stats.shadowOpen - 1);
         if (pnlUsd >= 0) strat.stats.shadowWins += 1;
         else strat.stats.shadowLosses += 1;
         strat.stats.shadowPnlUsd = Math.round((strat.stats.shadowPnlUsd + pnlUsd) * 100) / 100;
+        strat.stats.shadowReturnsPct.push(retPct);
+        if (strat.stats.shadowReturnsPct.length > 60) strat.stats.shadowReturnsPct.shift();
+
+        if (strat.stats.shadowPnlUsd > strat.stats.shadowPeakPnlUsd) {
+          strat.stats.shadowPeakPnlUsd = strat.stats.shadowPnlUsd;
+        }
+        const dd = Math.max(0, strat.stats.shadowPeakPnlUsd - strat.stats.shadowPnlUsd);
+        if (dd > strat.stats.shadowMaxDrawdownUsd) {
+          strat.stats.shadowMaxDrawdownUsd = Math.round(dd * 100) / 100;
+        }
+        strat.stats.shadowSharpe = computeSharpe(strat.stats.shadowReturnsPct);
+
+        this.evaluateTournamentGraduation(strat);
+        this.ctxProvider?.onDirty();
         this.shadowPositions.splice(i, 1);
       }
     }
@@ -684,7 +841,9 @@ export class AiLearningEngine {
     );
 
     for (const strat of this.dynamicStrategies) {
-      if (!strat.enabled || strat.rules.length === 0) continue;
+      if (!strat.enabled || strat.rules.length === 0 || strat.tournamentStatus === 'ELIMINATED') {
+        continue;
+      }
 
       for (const market of primaryMarkets) {
         if (market.secondsRemaining < 15) continue;
@@ -764,7 +923,7 @@ export class AiLearningEngine {
             netEdgePct: netEdge,
             maxAllocationUsd: strat.maxAllocationUsd,
             tripleBarrier: { ...strat.tripleBarrier },
-            summary: `[AI Strategy: ${strat.name}] Matched ${strat.rules.length} declarative rules (${strat.rules.map((r) => `${r.metric}${r.op}${r.threshold}`).join(', ')}) · Net Edge +${(netEdge * 100).toFixed(2)}%.`,
+            summary: `[AI Tournament Winner: ${strat.name}] Matched ${strat.rules.length} declarative rules · Sharpe ${strat.stats.shadowSharpe.toFixed(2)} · Net Edge +${(netEdge * 100).toFixed(2)}%.`,
           });
         }
       }
@@ -773,16 +932,46 @@ export class AiLearningEngine {
     return liveIntents;
   }
 
+  private evaluateTournamentGraduation(strat: AiDynamicStrategy): void {
+    if (!strat.shadowOnly) {
+      strat.tournamentStatus = 'PROMOTED_LIVE';
+      return;
+    }
+    const total = strat.stats.shadowWins + strat.stats.shadowLosses;
+    const minTrades = this.config.tournamentMinShadowTrades;
+    if (total < minTrades) {
+      strat.tournamentStatus = 'QUALIFYING';
+      return;
+    }
+    const wr = strat.stats.shadowWins / Math.max(1, total);
+    const qualifiedWinner =
+      wr >= 0.54 && strat.stats.shadowSharpe >= 0.85 && strat.stats.shadowPnlUsd > 0;
+    const chronicLoser = wr < 0.36 && strat.stats.shadowPnlUsd < -25;
+
+    if (qualifiedWinner) {
+      if (this.config.autoPromoteTournamentWinners) {
+        strat.shadowOnly = false;
+        strat.tournamentStatus = 'PROMOTED_LIVE';
+        this.ctxProvider?.onAlert?.(
+          `SHADOW TOURNAMENT GRADUATION\nAI Strategy "${strat.name}" auto-promoted to LIVE PAPER!\nShadow Stats: ${total}T · ${(wr * 100).toFixed(0)}% WR · Sharpe ${strat.stats.shadowSharpe.toFixed(2)} · P&L +$${strat.stats.shadowPnlUsd.toFixed(2)}`,
+        );
+      } else {
+        strat.tournamentStatus = 'READY_TO_PROMOTE';
+      }
+    } else if (chronicLoser) {
+      strat.tournamentStatus = 'ELIMINATED';
+      strat.enabled = false;
+    }
+  }
+
   public recordDynamicStrategyLiveClose(dynamicStrategyName: string, realizedPnlUsd: number): void {
     const strat = this.dynamicStrategies.find((s) => s.name === dynamicStrategyName);
     if (!strat) return;
     strat.stats.liveTrades += 1;
     strat.stats.livePnlUsd = Math.round((strat.stats.livePnlUsd + realizedPnlUsd) * 100) / 100;
+    this.ctxProvider?.onDirty();
   }
 
-  /**
-   * Deterministic quantitative clustering of losing trades — runs locally in Cold Plane.
-   */
   private recomputeMistakeClusters(): void {
     const losses = this.journal.filter((j) => j.pnlUsd < 0);
     if (losses.length === 0) {
@@ -802,7 +991,9 @@ export class AiLearningEngine {
     for (const [key, items] of groups.entries()) {
       const totalLossUsd = Math.round(items.reduce((s, x) => s + x.pnlUsd, 0) * 100) / 100;
       const avgToxicity =
-        Math.round((items.reduce((s, x) => s + x.entrySnapshot.toxicityScore, 0) / items.length) * 100) / 100;
+        Math.round(
+          (items.reduce((s, x) => s + x.entrySnapshot.toxicityScore, 0) / items.length) * 100,
+        ) / 100;
       const avgSpreadBps = Math.round(
         items.reduce((s, x) => s + x.entrySnapshot.spreadBps, 0) / items.length,
       );
@@ -810,10 +1001,12 @@ export class AiLearningEngine {
         items.reduce((s, x) => s + x.holdSec, 0) / items.length,
       );
 
-      // Find dominant regime
       const regimeCounts = new Map<ApexRegime, number>();
       for (const it of items) {
-        regimeCounts.set(it.entrySnapshot.apexRegime, (regimeCounts.get(it.entrySnapshot.apexRegime) ?? 0) + 1);
+        regimeCounts.set(
+          it.entrySnapshot.apexRegime,
+          (regimeCounts.get(it.entrySnapshot.apexRegime) ?? 0) + 1,
+        );
       }
       let dominantRegime: ApexRegime = 'TREND_EXPANSION';
       let bestRegimeCount = 0;
@@ -829,7 +1022,7 @@ export class AiLearningEngine {
       let suggestedOp: '>' | '<' = '>';
       let suggestedThreshold = Math.max(0.45, Math.round((avgToxicity - 0.05) * 100) / 100);
 
-      if (outcomeTag === 'SPREAD_DRAG') {
+      if (outcomeTag === 'SPREAD_DRAG' || outcomeTag === 'SLIPPAGE_BLEED') {
         suggestedMetric = 'spreadBps';
         suggestedOp = '>';
         suggestedThreshold = Math.max(140, Math.round(avgSpreadBps * 0.9));
@@ -864,14 +1057,10 @@ export class AiLearningEngine {
       });
     }
 
-    clusters.sort((a, b) => a.totalLossUsd - b.totalLossUsd); // Most negative first
+    clusters.sort((a, b) => a.totalLossUsd - b.totalLossUsd);
     this.mistakeClusters = clusters.slice(0, 8);
   }
 
-  /**
-   * Counterfactual Replay: simulates a guardrail across recorded TradeJournal entries
-   * to measure exact losses avoided vs wins blocked.
-   */
   private replayGuardrail(
     strategyScope: StrategyId | '*',
     metric: GuardrailMetricKey,
@@ -927,9 +1116,6 @@ export class AiLearningEngine {
     }
   }
 
-  /**
-   * Promotes a deterministic Mistake Cluster directly into an atomic Hot-Loop Guardrail.
-   */
   public promoteClusterToGuardrail(clusterId: string): MistakeGuardrailRule | null {
     const cluster = this.mistakeClusters.find((c) => c.id === clusterId);
     if (!cluster) return null;
@@ -954,11 +1140,13 @@ export class AiLearningEngine {
       replayLossesAvoided: replay.lossesAvoided,
       replayWinsBlocked: replay.winsBlocked,
       estimatedPnlImpactUsd: replay.pnlImpactUsd,
+      criticVerdict: 'SKIPPED',
       createdAt: Date.now(),
     };
 
     this.guardrails.unshift(rule);
     if (this.guardrails.length > MAX_GUARDRAILS) this.guardrails.pop();
+    this.ctxProvider?.onDirty();
     return { ...rule };
   }
 
@@ -966,6 +1154,7 @@ export class AiLearningEngine {
     const g = this.guardrails.find((x) => x.id === id);
     if (!g) return null;
     g.enabled = enabled;
+    this.ctxProvider?.onDirty();
     return { ...g };
   }
 
@@ -973,6 +1162,7 @@ export class AiLearningEngine {
     const idx = this.guardrails.findIndex((x) => x.id === id);
     if (idx === -1) return false;
     this.guardrails.splice(idx, 1);
+    this.ctxProvider?.onDirty();
     return true;
   }
 
@@ -983,7 +1173,6 @@ export class AiLearningEngine {
     const existing = this.ctxProvider.getStrategies().find((s) => s.id === p.strategyId);
     if (!existing) return null;
 
-    // Store rollback snapshot before mutating strategy
     p.previousConfig = {
       minEdgePct: existing.minEdgePct,
       cooldownSec: existing.cooldownSec,
@@ -998,6 +1187,7 @@ export class AiLearningEngine {
 
     p.status = 'APPLIED';
     p.appliedAt = Date.now();
+    this.ctxProvider.onDirty();
     return { ...p };
   }
 
@@ -1009,6 +1199,7 @@ export class AiLearningEngine {
     if (!restored) return null;
 
     p.status = 'ROLLED_BACK';
+    this.ctxProvider.onDirty();
     return { ...p };
   }
 
@@ -1016,6 +1207,7 @@ export class AiLearningEngine {
     const p = this.proposals.find((x) => x.id === id);
     if (!p) return null;
     p.status = 'DISMISSED';
+    this.ctxProvider?.onDirty();
     return { ...p };
   }
 
@@ -1025,8 +1217,17 @@ export class AiLearningEngine {
   ): AiDynamicStrategy | null {
     const s = this.dynamicStrategies.find((x) => x.id === id);
     if (!s) return null;
-    if (typeof patch.enabled === 'boolean') s.enabled = patch.enabled;
-    if (typeof patch.shadowOnly === 'boolean') s.shadowOnly = patch.shadowOnly;
+    if (typeof patch.enabled === 'boolean') {
+      s.enabled = patch.enabled;
+      if (patch.enabled && s.tournamentStatus === 'ELIMINATED') {
+        s.tournamentStatus = s.shadowOnly ? 'QUALIFYING' : 'PROMOTED_LIVE';
+      }
+    }
+    if (typeof patch.shadowOnly === 'boolean') {
+      s.shadowOnly = patch.shadowOnly;
+      s.tournamentStatus = patch.shadowOnly ? 'QUALIFYING' : 'PROMOTED_LIVE';
+    }
+    this.ctxProvider?.onDirty();
     return structuredClone(s);
   }
 
@@ -1035,13 +1236,14 @@ export class AiLearningEngine {
     if (idx === -1) return false;
     this.dynamicStrategies.splice(idx, 1);
     this.shadowPositions = this.shadowPositions.filter((sp) => sp.dynamicStrategyId !== id);
+    this.ctxProvider?.onDirty();
     return true;
   }
 
   /**
-   * COLD PLANE ASYNC WORKER: Calls OpenRouter or Gemini SDK off the HFT hot loop,
-   * analyzes trades, journals, decision thoughts, and mistake clusters, then produces
-   * schema-validated guardrails, strategy reworks (with rollback), and new declarative strategies.
+   * COLD PLANE ASYNC WORKER (2-Stage Multi-Model Ensemble):
+   *  Stage 1 (Proposer): Analyzes Trade Journal + Slippage Attribution + Decision Traces.
+   *  Stage 2 (Adversarial Risk Critic): Audits proposals for overfitting & rejects weak rules.
    */
   public async runCycle(
     trigger: 'manual' | 'auto' | 'telegram' = 'manual',
@@ -1073,6 +1275,7 @@ export class AiLearningEngine {
     }
 
     this.running = true;
+    this.stage = 'proposing';
     this.lastError = null;
     const startedAt = Date.now();
 
@@ -1080,17 +1283,18 @@ export class AiLearningEngine {
       const strategies = this.ctxProvider.getStrategies();
       const metrics = this.ctxProvider.getStrategyMetrics();
       const traces = this.ctxProvider.getRecentTraces().slice(0, 35);
-      const recentJournal = this.journal.slice(0, 45);
+      const execQuality = this.ctxProvider.getExecutionQuality();
+      const recentJournal = this.journal.slice(0, 50);
       const clusters = this.mistakeClusters;
 
       const systemPrompt = `You are the Chief Quantitative Risk & Alpha Research Director for PolyPulse, an ultra-low-latency Polymarket + Crypto Perpetual Futures HFT engine.
 Your job runs asynchronously on the Cold Plane so the Hot Loop stays sub-millisecond.
-Analyze the provided real execution telemetry, trade journal entries, operator notes, mistake clusters, decision traces (both executed and blocked), and current strategy parameters.
+Analyze execution telemetry, slippage/latency decay attribution, trade journal entries, operator notes, mistake clusters, decision traces, and current strategy parameters.
 
-Produce a strictly valid JSON object (NO markdown outside JSON) with this exact schema:
+Return ONLY a valid JSON object matching this exact schema:
 {
-  "headline": "Concise 1-sentence quantitative finding",
-  "rootCauseAnalysis": "Detailed 2-4 sentence data-driven post-mortem explaining exact failure modes and alpha sources observed in the data points",
+  "headline": "Concise 1-sentence quantitative finding (under 180 chars)",
+  "rootCauseAnalysis": "Detailed 2-4 sentence post-mortem distinguishing directional error vs slippage/spread/toxicity bleed",
   "mistakePatterns": ["Concrete anti-pattern #1 with metrics", "Concrete anti-pattern #2"],
   "guardrails": [
     {
@@ -1142,15 +1346,11 @@ Produce a strictly valid JSON object (NO markdown outside JSON) with this exact 
       }
     }
   ]
-}
-
-Rules:
-- Keep guardrails (1-3), reworks (1-3), and newStrategies (1-2) high-conviction, grounded in the provided data points.
-- Never invent invalid metric names or strategy IDs.
-- For newStrategies, provide 2 to 4 rules that work coherently together (e.g., apexAbsScore > 32 AND toxicityScore < 0.55 AND spreadBps < 260).`;
+}`;
 
       const telemetryPayload = {
         totalJournaledTrades: this.journal.length,
+        executionQualityAndSlippage: execQuality,
         recentJournal: recentJournal.map((j) => ({
           venue: j.venue,
           strategyId: j.strategyId,
@@ -1160,6 +1360,7 @@ Rules:
           holdSec: j.holdSec,
           closeReason: j.closeReason,
           outcomeTag: j.outcomeTag,
+          execution: j.execution,
           operatorNote: j.operatorNote || undefined,
           snap: j.entrySnapshot,
         })),
@@ -1178,7 +1379,7 @@ Rules:
           },
           metrics: metrics[s.id],
         })),
-        recentDecisionTraces: traces.slice(0, 20).map((t) => ({
+        recentDecisionTraces: traces.slice(0, 18).map((t) => ({
           controllerId: t.controllerId,
           action: t.action,
           outcome: t.outcome,
@@ -1187,28 +1388,18 @@ Rules:
           netEdgePct: t.inputs.netEdgePct,
           toxicity: t.inputs.toxicityScore,
           spreadBps: t.inputs.spreadBps,
-          ofi: t.inputs.ofiScore,
-        })),
-        existingGuardrails: this.guardrails.map((g) => ({
-          name: g.name,
-          metric: g.metric,
-          op: g.op,
-          threshold: g.threshold,
-          hitsBlocked: g.hitsBlocked,
         })),
       };
 
-      const userPrompt = `Analyze this live PolyPulse HFT dataset and generate post-mortem insights, anti-repeat guardrails, strategy parameter reworks, and a new declarative shadow strategy:\n\n${JSON.stringify(telemetryPayload)}`;
+      const userPrompt = `Analyze this live PolyPulse HFT dataset (including slippage & maker/taker execution quality) and propose anti-repeat guardrails, strategy reworks, and Walk-Forward Shadow Tournament strategies:\n\n${JSON.stringify(telemetryPayload)}`;
 
       const activeModel =
         provider === 'openrouter' ? this.config.openRouterModel : this.config.geminiModel;
 
-      let rawText = '';
-      if (provider === 'openrouter') {
-        rawText = await this.callOpenRouter(openRouterKey, activeModel, systemPrompt, userPrompt);
-      } else {
-        rawText = await this.callGemini(geminiKey, activeModel, systemPrompt, userPrompt);
-      }
+      const rawText =
+        provider === 'openrouter'
+          ? await this.callOpenRouter(openRouterKey, activeModel, systemPrompt, userPrompt)
+          : await this.callGemini(geminiKey, activeModel, systemPrompt, userPrompt);
 
       const rawObj = extractJsonObject(rawText);
       const parsed = aiResponseSchema.safeParse(rawObj);
@@ -1219,13 +1410,85 @@ Rules:
       }
 
       const data = parsed.data;
+
+      // Stage 2: Optional Multi-Model Ensemble Adversarial Risk Critic
+      let criticResult: z.infer<typeof criticReviewSchema> | null = null;
+      let usedCriticModel: string | null = null;
+      let criticRejectedCount = 0;
+
+      if (this.config.ensembleCriticEnabled) {
+        this.stage = 'critiquing';
+        try {
+          const guardrailReplayPreview = data.guardrails.map((g, idx) => ({
+            index: idx,
+            ...g,
+            counterfactualReplay: this.replayGuardrail(g.strategyScope, g.metric, g.op, g.threshold),
+          }));
+
+          const criticSystem = `You are an Adversarial Quantitative Risk Critic auditing proposed HFT trading rules for overfitting, excessive win-blocking, and curve-fitting.
+Be strict: mark REJECTED if a guardrail blocks more wins than losses (negative counterfactual P&L) or if a strategy has contradictory rules.
+Return ONLY valid JSON:
+{
+  "guardrailReviews": [{ "index": 0, "verdict": "APPROVED" | "CAUTION" | "REJECTED", "score": 0..100, "note": "short audit reason" }],
+  "reworkReviews": [{ "index": 0, "verdict": "APPROVED" | "CAUTION" | "REJECTED", "score": 0..100, "note": "short audit reason" }],
+  "strategyReviews": [{ "index": 0, "verdict": "APPROVED" | "CAUTION" | "REJECTED", "score": 0..100, "note": "short audit reason" }]
+}`;
+
+          const criticPayload = {
+            journalSize: this.journal.length,
+            guardrails: guardrailReplayPreview,
+            reworks: data.reworks.map((r, idx) => ({ index: idx, ...r })),
+            newStrategies: data.newStrategies.map((s, idx) => ({ index: idx, ...s })),
+          };
+
+          const criticUser = `Audit these proposed HFT rules strictly against overfitting and counterfactual replay:\n${JSON.stringify(criticPayload)}`;
+
+          let criticRaw = '';
+          if (provider === 'openrouter' && isKeyConfigured(openRouterKey)) {
+            usedCriticModel = this.config.criticModel;
+            criticRaw = await this.callOpenRouter(
+              openRouterKey,
+              this.config.criticModel,
+              criticSystem,
+              criticUser,
+            );
+          } else if (isKeyConfigured(geminiKey, 'MY_GEMINI_API_KEY')) {
+            usedCriticModel = `${this.config.geminiModel} (Critic Pass)`;
+            criticRaw = await this.callGemini(
+              geminiKey,
+              this.config.geminiModel,
+              criticSystem,
+              criticUser,
+            );
+          }
+
+          if (criticRaw) {
+            const parsedCritic = criticReviewSchema.safeParse(extractJsonObject(criticRaw));
+            if (parsedCritic.success) {
+              criticResult = parsedCritic.data;
+            }
+          }
+        } catch {
+          // If critic call transiently fails, proceed with deterministic counterfactual replay checks
+          criticResult = null;
+        }
+      }
+
       const now = Date.now();
       let guardrailsCreated = 0;
       let proposalsCreated = 0;
       let strategiesCreated = 0;
 
-      // 1. Register AI-learned Mistake Guardrails (deduplicated by metric+op+scope)
-      for (const g of data.guardrails) {
+      // 1. Register AI-learned Mistake Guardrails (filtered by Adversarial Critic)
+      for (let idx = 0; idx < data.guardrails.length; idx += 1) {
+        const g = data.guardrails[idx];
+        const review = criticResult?.guardrailReviews.find((r) => r.index === idx);
+        const verdict: CriticVerdict = review?.verdict ?? 'SKIPPED';
+        if (verdict === 'REJECTED') {
+          criticRejectedCount += 1;
+          continue;
+        }
+
         const dup = this.guardrails.some(
           (ex) =>
             ex.metric === g.metric &&
@@ -1240,7 +1503,9 @@ Rules:
           id: `gr-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
           name: g.name,
           description: g.description,
-          enabled: this.config.autoApplyGuardrails || replay.pnlImpactUsd >= 0,
+          enabled:
+            (this.config.autoApplyGuardrails || replay.pnlImpactUsd >= 0) &&
+            verdict !== 'CAUTION',
           source: 'AI_LEARNED',
           strategyScope: g.strategyScope,
           metric: g.metric,
@@ -1250,24 +1515,32 @@ Rules:
           replayLossesAvoided: replay.lossesAvoided,
           replayWinsBlocked: replay.winsBlocked,
           estimatedPnlImpactUsd: replay.pnlImpactUsd,
+          criticVerdict: verdict,
+          criticScore: review?.score,
+          criticNote: review?.note,
           createdAt: now,
         };
         this.guardrails.unshift(rule);
         guardrailsCreated += 1;
       }
-      if (this.guardrails.length > MAX_GUARDRAILS) {
-        this.guardrails.length = MAX_GUARDRAILS;
-      }
+      if (this.guardrails.length > MAX_GUARDRAILS) this.guardrails.length = MAX_GUARDRAILS;
 
-      // 2. Register Strategy Rework Proposals (with counterfactual estimate & optional auto-apply)
-      for (const r of data.reworks) {
+      // 2. Register Strategy Rework Proposals
+      for (let idx = 0; idx < data.reworks.length; idx += 1) {
+        const r = data.reworks[idx];
+        const review = criticResult?.reworkReviews.find((x) => x.index === idx);
+        const verdict: CriticVerdict = review?.verdict ?? 'SKIPPED';
+        if (verdict === 'REJECTED') {
+          criticRejectedCount += 1;
+          continue;
+        }
+
         const strat = strategies.find((s) => s.id === r.strategyId);
         if (!strat) continue;
         const stratJournal = this.journal.filter((j) => j.strategyId === r.strategyId);
         const stratLosses = stratJournal.filter((j) => j.pnlUsd < 0);
-        const estDelta = Math.round(
-          Math.abs(stratLosses.reduce((s, x) => s + x.pnlUsd, 0)) * 0.35 * 100,
-        ) / 100;
+        const estDelta =
+          Math.round(Math.abs(stratLosses.reduce((s, x) => s + x.pnlUsd, 0)) * 0.35 * 100) / 100;
 
         const proposal: StrategyReworkProposal = {
           id: `prop-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
@@ -1277,6 +1550,9 @@ Rules:
           evidenceCount: stratJournal.length,
           estimatedPnlDeltaUsd: estDelta,
           patch: r.patch,
+          criticVerdict: verdict,
+          criticScore: review?.score,
+          criticNote: review?.note,
           status: 'PENDING',
           createdAt: now,
           appliedAt: null,
@@ -1284,16 +1560,22 @@ Rules:
         this.proposals.unshift(proposal);
         proposalsCreated += 1;
 
-        if (this.config.autoApplyReworks) {
+        if (this.config.autoApplyReworks && verdict !== 'CAUTION') {
           this.applyProposal(proposal.id);
         }
       }
-      if (this.proposals.length > MAX_PROPOSALS) {
-        this.proposals.length = MAX_PROPOSALS;
-      }
+      if (this.proposals.length > MAX_PROPOSALS) this.proposals.length = MAX_PROPOSALS;
 
-      // 3. Register AI-Created Declarative Strategies (always start in Shadow Sandbox first!)
-      for (const ns of data.newStrategies) {
+      // 3. Register AI-Created Declarative Strategies (Enter Walk-Forward Shadow Tournament)
+      for (let idx = 0; idx < data.newStrategies.length; idx += 1) {
+        const ns = data.newStrategies[idx];
+        const review = criticResult?.strategyReviews.find((x) => x.index === idx);
+        const verdict: CriticVerdict = review?.verdict ?? 'SKIPPED';
+        if (verdict === 'REJECTED') {
+          criticRejectedCount += 1;
+          continue;
+        }
+
         const dup = this.dynamicStrategies.some(
           (ex) => ex.name.toLowerCase() === ns.name.toLowerCase(),
         );
@@ -1304,7 +1586,7 @@ Rules:
           name: ns.name,
           thesis: ns.thesis,
           enabled: true,
-          shadowOnly: true, // Prove on live ticks in Shadow Sandbox before Live Paper promotion!
+          shadowOnly: true,
           sideLogic: ns.sideLogic,
           rules: ns.rules as DynamicStrategyRuleCondition[],
           minEdgePct: ns.minEdgePct,
@@ -1317,12 +1599,20 @@ Rules:
             trailingDeltaPct: ns.tripleBarrier.trailingDeltaPct,
             timeLimitSec: ns.tripleBarrier.timeLimitSec,
           },
+          criticVerdict: verdict,
+          criticScore: review?.score,
+          criticNote: review?.note,
+          tournamentStatus: 'QUALIFYING',
           stats: {
             signalsFired: 0,
             shadowOpen: 0,
             shadowWins: 0,
             shadowLosses: 0,
             shadowPnlUsd: 0,
+            shadowSharpe: 0,
+            shadowMaxDrawdownUsd: 0,
+            shadowPeakPnlUsd: 0,
+            shadowReturnsPct: [],
             liveTrades: 0,
             livePnlUsd: 0,
           },
@@ -1341,6 +1631,8 @@ Rules:
         trigger,
         provider,
         model: activeModel,
+        criticModel: usedCriticModel,
+        criticRejectedCount,
         latencyMs: now - startedAt,
         tradesAnalyzed: recentJournal.length,
         tracesAnalyzed: traces.length,
@@ -1350,7 +1642,7 @@ Rules:
         guardrailsCreated,
         proposalsCreated,
         strategiesCreated,
-        rawSummary: `${provider.toUpperCase()} (${activeModel}) analyzed ${recentJournal.length} trades & ${traces.length} traces in ${((now - startedAt) / 1000).toFixed(1)}s -> ${guardrailsCreated} guardrails, ${proposalsCreated} reworks, ${strategiesCreated} shadow strategies.`,
+        rawSummary: `${provider.toUpperCase()} (${activeModel})${usedCriticModel ? ` + Critic (${usedCriticModel})` : ''} analyzed ${recentJournal.length} trades -> +${guardrailsCreated} guardrails, +${proposalsCreated} reworks, +${strategiesCreated} shadow strategies (${criticRejectedCount} rejected by critic).`,
       };
 
       this.reports.unshift(report);
@@ -1359,9 +1651,10 @@ Rules:
       this.lastRunAt = now;
       this.totalCyclesRun += 1;
       this.tradesSinceLastCycle = 0;
+      this.ctxProvider.onDirty();
 
       this.ctxProvider.onAlert?.(
-        `AI LEARNING CYCLE COMPLETE (${provider.toUpperCase()} · ${activeModel})\n${report.headline}\nGuardrails: +${guardrailsCreated} · Reworks: +${proposalsCreated} · Shadow Strategies: +${strategiesCreated}`,
+        `AI LEARNING CYCLE COMPLETE (${provider.toUpperCase()} · ${activeModel})\n${report.headline}\nGuardrails: +${guardrailsCreated} · Reworks: +${proposalsCreated} · Shadow Tournament: +${strategiesCreated} · Critic Rejected: ${criticRejectedCount}`,
       );
 
       return { ok: true, report };
@@ -1371,6 +1664,7 @@ Rules:
       return { ok: false, error: msg };
     } finally {
       this.running = false;
+      this.stage = 'idle';
     }
   }
 
@@ -1461,26 +1755,46 @@ Rules:
   }
 
   public getState(): LearningSystemState {
+    const persistence: PersistenceStatus = this.ctxProvider?.getPersistenceStatus() ?? {
+      enabled: true,
+      filePath: 'data/polypulse-memory.json',
+      loadedFromDisk: false,
+      restoredJournalCount: 0,
+      restoredGuardrailsCount: 0,
+      restoredStrategiesCount: 0,
+      lastSavedAt: null,
+      saveCount: 0,
+    };
+
     return {
       config: { ...this.config },
       status: {
         openRouterConfigured: isKeyConfigured(process.env.OPENROUTER_API_KEY),
         geminiConfigured: isKeyConfigured(process.env.GEMINI_API_KEY, 'MY_GEMINI_API_KEY'),
         running: this.running,
+        stage: this.stage,
         lastRunAt: this.lastRunAt,
         lastError: this.lastError,
-        hotLoopBlockingUs: 0, // Strictly zero — Cold Plane async worker never blocks HFT ticks
+        hotLoopBlockingUs: 0,
         guardrailEvalUs: this.guardrailEvalUs,
         totalCyclesRun: this.totalCyclesRun,
         tradesSinceLastCycle: this.tradesSinceLastCycle,
       },
+      persistence,
       availableOpenRouterModels: CURATED_OPENROUTER_MODELS,
-      journal: this.journal.slice(0, 60).map((j) => ({ ...j, entrySnapshot: { ...j.entrySnapshot } })),
+      journal: this.journal.slice(0, 60).map((j) => ({
+        ...j,
+        entrySnapshot: { ...j.entrySnapshot },
+        execution: j.execution ? { ...j.execution } : undefined,
+      })),
       mistakeClusters: this.mistakeClusters.map((c) => ({ ...c })),
       guardrails: this.guardrails.map((g) => ({ ...g })),
       proposals: this.proposals.map((p) => structuredClone(p)),
       dynamicStrategies: this.dynamicStrategies.map((s) => structuredClone(s)),
-      reports: this.reports.slice(0, 10).map((r) => ({ ...r, mistakePatterns: [...r.mistakePatterns] })),
+      reports: this.reports.slice(0, 10).map((r) => ({
+        ...r,
+        mistakePatterns: [...r.mistakePatterns],
+      })),
     };
   }
 }

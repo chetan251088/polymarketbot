@@ -184,6 +184,8 @@ export class PerpExecutionEngine {
   private totalFundingNetUsd = 0;
   private lastAutoEntryTs = 0;
   private lastHedgeCheckTs = 0;
+  private lastLeadLagTs = 0;
+  private lastFundingCarryTs = 0;
 
   private config: PerpDeskConfig = {
     autoScalpEnabled: true,
@@ -344,6 +346,8 @@ export class PerpExecutionEngine {
     allowNewEntries: boolean;
     apexEnabled: boolean;
     hedgeStrategyEnabled: boolean;
+    leadLagEnabled?: boolean;
+    fundingCarryEnabled?: boolean;
     apex: ApexSignalState;
     perpMarkets: PerpMarketSnapshot[];
     activePolymarketExecutors: PositionExecutorRecord[];
@@ -357,6 +361,8 @@ export class PerpExecutionEngine {
       allowNewEntries,
       apexEnabled,
       hedgeStrategyEnabled,
+      leadLagEnabled = false,
+      fundingCarryEnabled = false,
       apex,
       perpMarkets,
       activePolymarketExecutors,
@@ -545,6 +551,77 @@ export class PerpExecutionEngine {
               `POLY-PERP DELTA HEDGE ${opened.side} ${opened.symbol} ${opened.leverage}x\nNotional: $${opened.notionalUsd} offsetting $${Math.round(Math.abs(polyDelta))} Polymarket BTC exposure`,
             );
           }
+        }
+      }
+    }
+
+    // 4. Cross-Asset Lead-Lag Scalp on ETH-PERP / SOL-PERP when BTC breaks out first
+    if (
+      this.config.autoScalpEnabled &&
+      leadLagEnabled &&
+      Math.abs(btcPerp.cvd10sUsd) >= 65_000 &&
+      Math.abs(apex.compositeScore) >= 34 &&
+      now - this.lastLeadLagTs > 35_000
+    ) {
+      const ethPerp = marketBySym.get('ETH-PERP');
+      const solPerp = marketBySym.get('SOL-PERP');
+      const candidate =
+        solPerp && Math.abs(btcPerp.basisBps - solPerp.basisBps) >= 1.5
+          ? solPerp
+          : ethPerp;
+      if (candidate && !this.positions.some((p) => p.symbol === candidate.symbol)) {
+        this.lastLeadLagTs = now;
+        const side: 'LONG' | 'SHORT' = btcPerp.cvd10sUsd > 0 ? 'LONG' : 'SHORT';
+        const opened = this.openPosition({
+          symbol: candidate.symbol,
+          side,
+          leverage: Math.min(6, this.config.defaultLeverage),
+          marginUsd: Math.round(this.config.defaultMarginUsd * 0.8),
+          market: candidate,
+          source: 'APEX_AUTO',
+          rationale: `Cross-Asset Lead-Lag: BTC 10s CVD ${btcPerp.cvd10sUsd >= 0 ? '+' : '-'}$${Math.round(Math.abs(btcPerp.cvd10sUsd) / 1000)}k leading ${candidate.symbol} repricing.`,
+        });
+        if (opened) {
+          onPositionOpened?.(opened);
+          onAlert?.(
+            'entry',
+            `CROSS-ASSET LEAD-LAG ${opened.side} ${opened.symbol} ${opened.leverage}x\nBTC impulse front-running ${candidate.symbol} at $${opened.entryPrice.toFixed(2)}`,
+          );
+        }
+      }
+    }
+
+    // 5. Volatility-Regime Funding Rate Carry Harvest (collect extreme funding APR)
+    if (
+      this.config.autoScalpEnabled &&
+      fundingCarryEnabled &&
+      now - this.lastFundingCarryTs > 60_000
+    ) {
+      const extremeMarket = perpMarkets.find(
+        (m) =>
+          (m.fundingAprPct >= 30 || m.fundingAprPct <= -20) &&
+          !this.positions.some((p) => p.symbol === m.symbol && p.source === 'POLY_HEDGE'),
+      );
+      if (extremeMarket && this.positions.length < 4) {
+        this.lastFundingCarryTs = now;
+        const carrySide: 'LONG' | 'SHORT' = extremeMarket.fundingAprPct > 0 ? 'SHORT' : 'LONG';
+        const opened = this.openPosition({
+          symbol: extremeMarket.symbol,
+          side: carrySide,
+          leverage: 3,
+          marginUsd: Math.round(this.config.defaultMarginUsd * 0.75),
+          market: extremeMarket,
+          source: 'POLY_HEDGE',
+          tpRoePct: 0.055,
+          slRoePct: 0.03,
+          rationale: `Funding Carry Harvest: collecting ${Math.abs(extremeMarket.fundingAprPct).toFixed(1)}% APR funding on ${extremeMarket.symbol} (${carrySide} 3x low-vol carry).`,
+        });
+        if (opened) {
+          onPositionOpened?.(opened);
+          onAlert?.(
+            'entry',
+            `FUNDING CARRY ${opened.side} ${opened.symbol} 3x\nHarvesting ${extremeMarket.fundingAprPct.toFixed(1)}% APR funding at $${opened.entryPrice.toFixed(2)}`,
+          );
         }
       }
     }

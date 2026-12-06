@@ -228,9 +228,13 @@ export function useEngineStream() {
     async (patch: {
       provider?: 'openrouter' | 'gemini';
       openRouterModel?: string;
+      ensembleCriticEnabled?: boolean;
+      criticModel?: string;
       autoLearnEveryNTrades?: number;
       autoApplyGuardrails?: boolean;
       autoApplyReworks?: boolean;
+      autoPromoteTournamentWinners?: boolean;
+      tournamentMinShadowTrades?: number;
     }) => {
       const res = await fetch('/api/learning/config', {
         method: 'PATCH',
@@ -243,6 +247,32 @@ export function useEngineStream() {
     },
     [],
   );
+
+  const updateRouterConfig = useCallback(
+    async (patch: {
+      makerFirstEnabled?: boolean;
+      postOnlyCancelMs?: number;
+      urgencyEdgeThresholdPct?: number;
+      makerRebateBps?: number;
+      takerFeeBps?: number;
+      adverseSpotMoveCancelBps?: number;
+    }) => {
+      const res = await fetch('/api/router/config', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) throw new Error('Failed to update Smart Order Router settings');
+      return res.json();
+    },
+    [],
+  );
+
+  const flushPersistence = useCallback(async () => {
+    const res = await fetch('/api/persistence/flush', { method: 'POST' });
+    if (!res.ok) throw new Error('Failed to persist memory snapshot');
+    return res.json();
+  }, []);
 
   const runAiLearningCycle = useCallback(async () => {
     const res = await fetch('/api/learning/run', { method: 'POST' });
@@ -339,6 +369,8 @@ export function useEngineStream() {
     flattenPerpPositions,
     updatePerpConfig,
     updateLearningConfig,
+    updateRouterConfig,
+    flushPersistence,
     runAiLearningCycle,
     promoteMistakeCluster,
     toggleGuardrail,
