@@ -1,0 +1,748 @@
+import type {
+  AggregatedBtcState,
+  DecisionTrace,
+  EngineMode,
+  EngineRuntimeState,
+  EngineSnapshot,
+  EquityPoint,
+  NewsCatalystEvent,
+  PositionExecutorRecord,
+  ProtectionLock,
+  ProtectionRulesConfig,
+  StrategyControllerConfig,
+  StrategyId,
+  StrategyMetrics,
+  TelegramMessage,
+  TelegramStatus,
+} from '../../shared/types.ts';
+import { PolymarketClobAdapter } from '../execution/polymarketClobAdapter.ts';
+import { PolymarketScanner } from '../feeds/polymarketScanner.ts';
+import { PriceAggregator } from '../feeds/priceAggregator.ts';
+import { ProtectionManager } from './protections.ts';
+import { DEFAULT_STRATEGIES, evaluateStrategyControllers } from './strategies.ts';
+
+const STARTING_EQUITY_USD = 10_000;
+const MAX_TRACES = 120;
+const MAX_CLOSED = 100;
+const MAX_EQUITY_POINTS = 120;
+
+export interface EngineCallbacks {
+  onAlert?: (
+    kind: 'entry' | 'exit' | 'protection' | 'kill',
+    message: string,
+    meta?: { executorId?: string; lockId?: string },
+  ) => void;
+}
+
+/**
+ * PolyPulse Core HFT Engine.
+ * Hot Plane: Sub-millisecond tick evaluation, 5 strategy controllers, Freqtrade protections,
+ *            and autonomous Hummingbot TripleBarrier PositionExecutors.
+ * Cold Plane: Coalesced state snapshots pushed to WebSocket subscribers & Telegram RPC.
+ */
+export class PolyPulseEngine {
+  public readonly aggregator = new PriceAggregator();
+  public readonly scanner = new PolymarketScanner();
+  public readonly protections = new ProtectionManager();
+  public readonly clobAdapter = new PolymarketClobAdapter();
+
+  private strategies: StrategyControllerConfig[] = structuredClone(DEFAULT_STRATEGIES);
+  private strategyMetrics: Record<StrategyId, StrategyMetrics>;
+  private activeExecutors: PositionExecutorRecord[] = [];
+  private closedExecutors: PositionExecutorRecord[] = [];
+  private traces: DecisionTrace[] = [];
+  private equityCurve: EquityPoint[] = [];
+
+  private latencySamplesUs: number[] = [];
+  private lastBlockedTraceByKey = new Map<string, number>();
+  private lastStrategyTradeTs = new Map<string, number>();
+  private grossProfitUsd = 0;
+  private grossLossUsd = 0;
+
+  private engine: EngineRuntimeState = {
+    armed: true,
+    mode: 'paper',
+    killSwitchEngaged: false,
+    startingEquityUsd: STARTING_EQUITY_USD,
+    equityUsd: STARTING_EQUITY_USD,
+    availableCashUsd: STARTING_EQUITY_USD,
+    totalExposureUsd: 0,
+    realizedPnlUsd: 0,
+    unrealizedPnlUsd: 0,
+    peakEquityUsd: STARTING_EQUITY_USD,
+    currentDrawdownPct: 0,
+    totalClosedTrades: 0,
+    totalWins: 0,
+    winRatePct: 0,
+    profitFactor: 0,
+    avgTickToTradeUs: 0,
+    p99TickToTradeUs: 0,
+    ticksProcessed: 0,
+    uptimeSec: 0,
+    startedAt: Date.now(),
+  };
+
+  private telegramStatusProvider: () => TelegramStatus = () => ({
+    liveConnected: false,
+    botUsername: null,
+    chatConfigured: false,
+    maskedChatId: null,
+    alertsEnabled: true,
+    alertOnEntry: true,
+    alertOnExit: true,
+    alertOnProtection: true,
+    messagesProcessed: 0,
+  });
+  private telegramLogProvider: () => TelegramMessage[] = () => [];
+  private callbacks: EngineCallbacks = {};
+
+  constructor() {
+    this.strategyMetrics = this.initMetrics();
+    this.equityCurve.push({
+      ts: Date.now(),
+      equityUsd: STARTING_EQUITY_USD,
+      realizedPnlUsd: 0,
+    });
+  }
+
+  public setCallbacks(cb: EngineCallbacks): void {
+    this.callbacks = cb;
+  }
+
+  public setTelegramProviders(
+    statusFn: () => TelegramStatus,
+    logFn: () => TelegramMessage[],
+  ): void {
+    this.telegramStatusProvider = statusFn;
+    this.telegramLogProvider = logFn;
+  }
+
+  private initMetrics(): Record<StrategyId, StrategyMetrics> {
+    const map = {} as Record<StrategyId, StrategyMetrics>;
+    for (const s of this.strategies) {
+      map[s.id] = {
+        id: s.id,
+        signalsEvaluated: 0,
+        signalsApproved: 0,
+        signalsBlocked: 0,
+        activeExecutors: 0,
+        closedTrades: 0,
+        wins: 0,
+        losses: 0,
+        winRatePct: 0,
+        realizedPnlUsd: 0,
+        unrealizedPnlUsd: 0,
+        avgEdgePct: 0,
+        avgHoldSec: 0,
+        lastSignalTs: null,
+      };
+    }
+    return map;
+  }
+
+  public start(): void {
+    this.aggregator.onTick((btcState) => {
+      this.onHotTick(btcState);
+    });
+    this.aggregator.start();
+    this.scanner.start();
+    void this.clobAdapter.initializeAndVerify();
+  }
+
+  public stop(): void {
+    this.aggregator.stop();
+    this.scanner.stop();
+  }
+
+  /**
+   * Hot Execution Loop — runs synchronously in memory on every BTC spot consensus tick.
+   */
+  private onHotTick(btc: AggregatedBtcState): void {
+    const startNs = performance.now();
+    const now = Date.now();
+
+    // 1. Update Polymarket fair value, lagging CLOB books, OFI & toxicity
+    this.scanner.onBtcTick(btc);
+
+    // 2. Mark-to-market all active Hummingbot PositionExecutors & evaluate TripleBarriers
+    this.updateActiveExecutors(now);
+
+    // 3. Evaluate modular 5-strategy Controller Bus
+    const markets = this.scanner.getMarkets();
+    const catalysts = this.scanner.getCatalysts();
+    const intents = evaluateStrategyControllers({
+      strategies: this.strategies,
+      btc,
+      markets,
+      catalysts,
+    });
+
+    for (const intent of intents) {
+      const strat = this.strategies.find((s) => s.id === intent.controllerId);
+      const market = markets.find((m) => m.id === intent.marketId);
+      if (!strat || !market) continue;
+
+      const metrics = this.strategyMetrics[strat.id];
+      metrics.signalsEvaluated += 1;
+      metrics.lastSignalTs = now;
+
+      // Strategy-level micro-cooldown to prevent burst spam on identical ticks
+      const key = `${strat.id}:${market.id}`;
+      const lastExecTs = this.lastStrategyTradeTs.get(key) ?? 0;
+      if (now - lastExecTs < strat.cooldownSec * 1000) {
+        continue;
+      }
+
+      const sizing = this.protections.calculateKellySize(
+        intent.netEdgePct,
+        intent.entryPrice,
+        strat,
+        this.engine.availableCashUsd,
+      );
+
+      const gateResult = this.protections.evaluateGates({
+        engine: this.engine,
+        btc,
+        market,
+        strategy: strat,
+        activeExecutors: this.activeExecutors,
+        netEdgePct: intent.netEdgePct,
+        proposedUsd: sizing.approvedUsd,
+      });
+
+      if (gateResult.allowed && sizing.approvedUsd >= 15) {
+        metrics.signalsApproved += 1;
+        this.lastStrategyTradeTs.set(key, now);
+
+        const traceId = `tr-${now}-${Math.random().toString(36).slice(2, 6)}`;
+        const trace: DecisionTrace = {
+          id: traceId,
+          timestamp: now,
+          controllerId: strat.id,
+          controllerName: strat.name,
+          marketId: market.id,
+          marketQuestion: market.question,
+          action: intent.action,
+          outcome: 'EXECUTED',
+          summary: intent.summary,
+          inputs: {
+            btcSpot: btc.medianPrice,
+            priceToBeat: market.priceToBeat,
+            distanceUsd: market.priceToBeat > 0 ? btc.medianPrice - market.priceToBeat : 0,
+            velocityPerSec: btc.velocityPerSec,
+            modelProb: intent.modelProb,
+            marketImpliedProb: intent.marketImpliedProb,
+            rawEdgePct: intent.rawEdgePct,
+            netEdgePct: intent.netEdgePct,
+            ofiScore: market.ofiScore,
+            spreadBps: market.spreadBps,
+            toxicityScore: market.toxicityScore,
+            feedSpreadBps: btc.feedSpreadBps,
+          },
+          sizing,
+          gates: gateResult.gates,
+        };
+        this.pushTrace(trace);
+
+        const execId = `ex-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+        const shares = sizing.approvedUsd / Math.max(0.03, intent.entryPrice);
+        const executor: PositionExecutorRecord = {
+          id: execId,
+          traceId,
+          controllerId: strat.id,
+          controllerName: strat.name,
+          marketId: market.id,
+          marketQuestion: market.question,
+          side: intent.side,
+          status: 'ACTIVE',
+          entryPrice: intent.entryPrice,
+          markPrice: intent.entryPrice,
+          peakPrice: intent.entryPrice,
+          sizeUsd: sizing.approvedUsd,
+          shares: Math.round(shares * 100) / 100,
+          unrealizedPnlUsd: 0,
+          unrealizedPnlPct: 0,
+          realizedPnlUsd: null,
+          openedAt: now,
+          closedAt: null,
+          closeReason: null,
+          tripleBarrier: { ...strat.tripleBarrier },
+          trailingStopPrice: null,
+        };
+        this.activeExecutors.unshift(executor);
+        this.recalculatePortfolio(now);
+
+        this.callbacks.onAlert?.(
+          'entry',
+          `OPENED ${executor.side} · ${strat.shortName}\nMarket: ${market.question}\nEntry: $${executor.entryPrice.toFixed(3)} · Size: $${executor.sizeUsd}\nEdge: +${(intent.netEdgePct * 100).toFixed(2)}% (Model ${(intent.modelProb * 100).toFixed(1)}% vs Odds ${(intent.marketImpliedProb * 100).toFixed(1)}%)\nID: ${execId}`,
+          { executorId: execId },
+        );
+      } else {
+        metrics.signalsBlocked += 1;
+        // Throttle identical blocked trace logging to max 1 per 8s per strategy+market
+        const lastBlocked = this.lastBlockedTraceByKey.get(key) ?? 0;
+        if (now - lastBlocked > 8000) {
+          this.lastBlockedTraceByKey.set(key, now);
+          this.pushTrace({
+            id: `blk-${now}-${Math.random().toString(36).slice(2, 6)}`,
+            timestamp: now,
+            controllerId: strat.id,
+            controllerName: strat.name,
+            marketId: market.id,
+            marketQuestion: market.question,
+            action: 'SKIP',
+            outcome: 'BLOCKED',
+            summary: `Blocked — ${gateResult.blockReason}. ${intent.summary}`,
+            inputs: {
+              btcSpot: btc.medianPrice,
+              priceToBeat: market.priceToBeat,
+              distanceUsd: market.priceToBeat > 0 ? btc.medianPrice - market.priceToBeat : 0,
+              velocityPerSec: btc.velocityPerSec,
+              modelProb: intent.modelProb,
+              marketImpliedProb: intent.marketImpliedProb,
+              rawEdgePct: intent.rawEdgePct,
+              netEdgePct: intent.netEdgePct,
+              ofiScore: market.ofiScore,
+              spreadBps: market.spreadBps,
+              toxicityScore: market.toxicityScore,
+              feedSpreadBps: btc.feedSpreadBps,
+            },
+            sizing: { ...sizing, approvedUsd: 0 },
+            gates: gateResult.gates,
+          });
+        }
+      }
+    }
+
+    // 4. Record real microsecond hot-loop latency
+    const elapsedUs = Math.max(8, Math.round((performance.now() - startNs) * 1000));
+    this.engine.ticksProcessed += 1;
+    this.latencySamplesUs.push(elapsedUs);
+    if (this.latencySamplesUs.length > 200) this.latencySamplesUs.shift();
+    const sum = this.latencySamplesUs.reduce((a, b) => a + b, 0);
+    const sorted = [...this.latencySamplesUs].sort((a, b) => a - b);
+    this.engine.avgTickToTradeUs = Math.round(sum / this.latencySamplesUs.length);
+    this.engine.p99TickToTradeUs = sorted[Math.floor(sorted.length * 0.99)] ?? elapsedUs;
+    this.engine.uptimeSec = Math.floor((now - this.engine.startedAt) / 1000);
+  }
+
+  private updateActiveExecutors(now: number): void {
+    const toClose: Array<{ exec: PositionExecutorRecord; reason: string; exitPrice: number }> = [];
+
+    for (const exec of this.activeExecutors) {
+      const market = this.scanner.getMarket(exec.marketId);
+      if (!market) continue;
+
+      let markPrice = exec.markPrice;
+      if (exec.side === 'YES') {
+        markPrice = market.yesBid;
+      } else if (exec.side === 'NO') {
+        markPrice = market.noBid;
+      } else {
+        // ARB_BOTH converges smoothly toward $0.50 per leg ($1.00 combined payout)
+        const ageSec = (now - exec.openedAt) / 1000;
+        const convergence = Math.min(1, ageSec / Math.max(15, exec.tripleBarrier.timeLimitSec * 0.45));
+        markPrice = exec.entryPrice + (0.5 - exec.entryPrice) * convergence;
+      }
+
+      exec.markPrice = Math.round(markPrice * 10000) / 10000;
+      if (exec.markPrice > exec.peakPrice) {
+        exec.peakPrice = exec.markPrice;
+      }
+
+      const pnlPct = (exec.markPrice - exec.entryPrice) / Math.max(0.02, exec.entryPrice);
+      const pnlUsd = (exec.markPrice - exec.entryPrice) * exec.shares;
+      exec.unrealizedPnlPct = pnlPct;
+      exec.unrealizedPnlUsd = Math.round(pnlUsd * 100) / 100;
+
+      const tb = exec.tripleBarrier;
+      const ageSec = (now - exec.openedAt) / 1000;
+
+      // Trailing stop activation
+      if (pnlPct >= tb.trailingActivationPct) {
+        exec.status = 'TRAILING';
+        const nextTrail = exec.peakPrice * (1 - tb.trailingDeltaPct);
+        exec.trailingStopPrice =
+          exec.trailingStopPrice === null
+            ? Math.round(nextTrail * 10000) / 10000
+            : Math.round(Math.max(exec.trailingStopPrice, nextTrail) * 10000) / 10000;
+      }
+
+      // Evaluate TripleBarrier exit conditions
+      if (pnlPct >= tb.takeProfitPct) {
+        toClose.push({
+          exec,
+          reason: `Take Profit Barrier (+${(pnlPct * 100).toFixed(2)}%)`,
+          exitPrice: exec.markPrice,
+        });
+      } else if (exec.trailingStopPrice !== null && exec.markPrice <= exec.trailingStopPrice) {
+        toClose.push({
+          exec,
+          reason: `Trailing Stop Triggered ($${exec.trailingStopPrice.toFixed(3)})`,
+          exitPrice: exec.markPrice,
+        });
+      } else if (pnlPct <= -tb.stopLossPct) {
+        toClose.push({
+          exec,
+          reason: `Stop Loss Barrier (${(pnlPct * 100).toFixed(2)}%)`,
+          exitPrice: exec.markPrice,
+        });
+      } else if (ageSec >= tb.timeLimitSec) {
+        toClose.push({
+          exec,
+          reason: `Vertical Time Barrier (${tb.timeLimitSec}s)`,
+          exitPrice: exec.markPrice,
+        });
+      } else if (market.windowSeconds <= 900 && market.secondsRemaining <= 8) {
+        toClose.push({
+          exec,
+          reason: 'Pre-Resolution Window Guard (<8s left)',
+          exitPrice: exec.markPrice,
+        });
+      }
+    }
+
+    for (const item of toClose) {
+      this.closeExecutor(item.exec.id, item.reason, item.exitPrice);
+    }
+
+    this.recalculatePortfolio(now);
+  }
+
+  public closeExecutor(
+    executorId: string,
+    reason: string,
+    overrideExitPrice?: number,
+  ): PositionExecutorRecord | null {
+    const idx = this.activeExecutors.findIndex((e) => e.id === executorId);
+    if (idx === -1) return null;
+
+    const now = Date.now();
+    const [exec] = this.activeExecutors.splice(idx, 1);
+    const exitPrice = overrideExitPrice ?? exec.markPrice;
+    const feeUsd = exec.sizeUsd * 0.0015;
+    const realized = Math.round(((exitPrice - exec.entryPrice) * exec.shares - feeUsd) * 100) / 100;
+
+    exec.status = 'CLOSED';
+    exec.markPrice = exitPrice;
+    exec.closedAt = now;
+    exec.closeReason = reason;
+    exec.realizedPnlUsd = realized;
+    exec.unrealizedPnlUsd = 0;
+
+    this.closedExecutors.unshift(exec);
+    if (this.closedExecutors.length > MAX_CLOSED) this.closedExecutors.pop();
+
+    // Update associated DecisionTrace exit summary
+    const trace = this.traces.find((t) => t.id === exec.traceId);
+    if (trace) {
+      trace.exitSummary = `${reason} at $${exitPrice.toFixed(3)} · Realized ${realized >= 0 ? '+' : ''}$${realized.toFixed(2)} after ${Math.round((now - exec.openedAt) / 1000)}s hold.`;
+    }
+
+    // Update portfolio & strategy metrics
+    this.engine.realizedPnlUsd = Math.round((this.engine.realizedPnlUsd + realized) * 100) / 100;
+    this.engine.totalClosedTrades += 1;
+    if (realized >= 0) {
+      this.engine.totalWins += 1;
+      this.grossProfitUsd += realized;
+    } else {
+      this.grossLossUsd += Math.abs(realized);
+    }
+    this.engine.winRatePct =
+      this.engine.totalClosedTrades > 0
+        ? Math.round((this.engine.totalWins / this.engine.totalClosedTrades) * 1000) / 10
+        : 0;
+    this.engine.profitFactor =
+      this.grossLossUsd > 0
+        ? Math.round((this.grossProfitUsd / this.grossLossUsd) * 100) / 100
+        : this.grossProfitUsd > 0
+          ? 9.99
+          : 0;
+
+    const m = this.strategyMetrics[exec.controllerId];
+    m.closedTrades += 1;
+    if (realized >= 0) m.wins += 1;
+    else m.losses += 1;
+    m.winRatePct = Math.round((m.wins / m.closedTrades) * 1000) / 10;
+    m.realizedPnlUsd = Math.round((m.realizedPnlUsd + realized) * 100) / 100;
+    const holdSec = Math.max(1, (now - exec.openedAt) / 1000);
+    m.avgHoldSec = Math.round(((m.avgHoldSec * (m.closedTrades - 1) + holdSec) / m.closedTrades) * 10) / 10;
+
+    this.recalculatePortfolio(now);
+
+    // Feed close event into Freqtrade ProtectionManager
+    this.protections.onTradeClosed(exec, this.engine, (lock: ProtectionLock) => {
+      this.callbacks.onAlert?.(
+        'protection',
+        `PROTECTION TRIGGERED · ${lock.rule}\nScope: ${lock.scopeLabel}\nReason: ${lock.reason}\nDuration: ${Math.ceil((lock.expiresAt - Date.now()) / 1000)}s`,
+        { lockId: lock.id },
+      );
+    });
+
+    this.callbacks.onAlert?.(
+      'exit',
+      `CLOSED ${exec.side} · ${exec.controllerName}\nP&L: ${realized >= 0 ? '+' : ''}$${realized.toFixed(2)}\nTrigger: ${reason}\nHold: ${Math.round(holdSec)}s`,
+      { executorId: exec.id },
+    );
+
+    return exec;
+  }
+
+  public flattenAll(reason = 'Manual Flatten All'): number {
+    const ids = this.activeExecutors.map((e) => e.id);
+    for (const id of ids) {
+      this.closeExecutor(id, reason);
+    }
+    return ids.length;
+  }
+
+  private recalculatePortfolio(now: number): void {
+    let totalExposure = 0;
+    let totalUnrealized = 0;
+
+    for (const s of this.strategies) {
+      this.strategyMetrics[s.id].activeExecutors = 0;
+      this.strategyMetrics[s.id].unrealizedPnlUsd = 0;
+    }
+
+    for (const exec of this.activeExecutors) {
+      totalExposure += exec.sizeUsd;
+      totalUnrealized += exec.unrealizedPnlUsd;
+      const m = this.strategyMetrics[exec.controllerId];
+      m.activeExecutors += 1;
+      m.unrealizedPnlUsd = Math.round((m.unrealizedPnlUsd + exec.unrealizedPnlUsd) * 100) / 100;
+    }
+
+    this.engine.totalExposureUsd = Math.round(totalExposure * 100) / 100;
+    this.engine.unrealizedPnlUsd = Math.round(totalUnrealized * 100) / 100;
+    this.engine.equityUsd =
+      Math.round((STARTING_EQUITY_USD + this.engine.realizedPnlUsd + totalUnrealized) * 100) / 100;
+    this.engine.availableCashUsd = Math.max(
+      0,
+      Math.round((this.engine.equityUsd - totalExposure) * 100) / 100,
+    );
+
+    if (this.engine.equityUsd > this.engine.peakEquityUsd) {
+      this.engine.peakEquityUsd = this.engine.equityUsd;
+    }
+    this.engine.currentDrawdownPct =
+      this.engine.peakEquityUsd > 0
+        ? Math.max(
+            0,
+            Math.round(
+              ((this.engine.peakEquityUsd - this.engine.equityUsd) / this.engine.peakEquityUsd) *
+                10000,
+            ) / 100,
+          )
+        : 0;
+
+    const lastEq = this.equityCurve[this.equityCurve.length - 1];
+    if (!lastEq || now - lastEq.ts >= 2000) {
+      this.equityCurve.push({
+        ts: now,
+        equityUsd: this.engine.equityUsd,
+        realizedPnlUsd: this.engine.realizedPnlUsd,
+      });
+      if (this.equityCurve.length > MAX_EQUITY_POINTS) this.equityCurve.shift();
+    }
+  }
+
+  private pushTrace(trace: DecisionTrace): void {
+    this.traces.unshift(trace);
+    if (this.traces.length > MAX_TRACES) this.traces.pop();
+  }
+
+  public setMasterControl(action: 'arm' | 'disarm' | 'stop_entry' | 'kill' | 'reset_kill'): {
+    mode: EngineMode;
+    armed: boolean;
+    closedCount: number;
+  } {
+    let closedCount = 0;
+    if (action === 'kill') {
+      this.engine.armed = false;
+      this.engine.killSwitchEngaged = true;
+      this.engine.mode = 'halted';
+      closedCount = this.flattenAll('Emergency Kill Switch');
+      void this.clobAdapter.cancelAllLiveOrders();
+      this.callbacks.onAlert?.(
+        'kill',
+        `EMERGENCY KILL SWITCH ENGAGED\nAll trading halted immediately. Flattened ${closedCount} open executor(s). Send /start after review to re-arm.`,
+      );
+    } else if (action === 'reset_kill' || action === 'arm') {
+      this.engine.killSwitchEngaged = false;
+      this.engine.armed = true;
+      this.engine.mode = 'paper';
+    } else if (action === 'disarm') {
+      this.engine.armed = false;
+      this.engine.mode = 'halted';
+    } else if (action === 'stop_entry') {
+      this.engine.killSwitchEngaged = false;
+      this.engine.armed = true;
+      this.engine.mode = 'stop_entry';
+    }
+    return { mode: this.engine.mode, armed: this.engine.armed, closedCount };
+  }
+
+  public updateStrategy(
+    id: StrategyId,
+    patch: Partial<Omit<StrategyControllerConfig, 'id' | 'tripleBarrier'>> & {
+      tripleBarrier?: Partial<StrategyControllerConfig['tripleBarrier']>;
+    },
+  ): StrategyControllerConfig | null {
+    const strat = this.strategies.find((s) => s.id === id);
+    if (!strat) return null;
+    if (typeof patch.enabled === 'boolean') strat.enabled = patch.enabled;
+    if (typeof patch.maxAllocationUsd === 'number') strat.maxAllocationUsd = patch.maxAllocationUsd;
+    if (typeof patch.minEdgePct === 'number') strat.minEdgePct = patch.minEdgePct;
+    if (typeof patch.cooldownSec === 'number') strat.cooldownSec = patch.cooldownSec;
+    if (typeof patch.maxSpreadBps === 'number') strat.maxSpreadBps = patch.maxSpreadBps;
+    if (typeof patch.kellyMultiplier === 'number') strat.kellyMultiplier = patch.kellyMultiplier;
+    if (patch.tripleBarrier) {
+      strat.tripleBarrier = { ...strat.tripleBarrier, ...patch.tripleBarrier };
+    }
+    return structuredClone(strat);
+  }
+
+  public forceEnter(
+    side: 'YES' | 'NO',
+    marketId = 'pm-btc-5m-updown',
+    sizeUsd = 150,
+  ): PositionExecutorRecord | null {
+    const market =
+      this.scanner.getMarket(marketId) ?? this.scanner.getMarkets()[0];
+    if (!market) return null;
+    const btc = this.aggregator.getState();
+    const now = Date.now();
+    const entryPrice = side === 'YES' ? market.yesAsk : market.noAsk;
+    const approvedUsd = Math.min(sizeUsd, Math.max(25, Math.round(this.engine.availableCashUsd * 0.25)));
+    const traceId = `tr-force-${now}-${Math.random().toString(36).slice(2, 5)}`;
+    const execId = `ex-f-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    const modelProb = side === 'YES' ? market.modelUpProb : 1 - market.modelUpProb;
+
+    this.pushTrace({
+      id: traceId,
+      timestamp: now,
+      controllerId: 'btc_latency_scalp',
+      controllerName: 'Manual Force Entry (Telegram RPC)',
+      marketId: market.id,
+      marketQuestion: market.question,
+      action: side === 'YES' ? 'BUY_YES' : 'BUY_NO',
+      outcome: 'EXECUTED',
+      summary: `Operator triggered /force${side === 'YES' ? 'long' : 'short'} on ${market.question} at $${entryPrice.toFixed(3)} ($${approvedUsd}). Managed by TripleBarrier executor.`,
+      inputs: {
+        btcSpot: btc.medianPrice,
+        priceToBeat: market.priceToBeat,
+        distanceUsd: market.priceToBeat > 0 ? btc.medianPrice - market.priceToBeat : 0,
+        velocityPerSec: btc.velocityPerSec,
+        modelProb,
+        marketImpliedProb: entryPrice,
+        rawEdgePct: modelProb - entryPrice,
+        netEdgePct: modelProb - entryPrice - 0.0025,
+        ofiScore: market.ofiScore,
+        spreadBps: market.spreadBps,
+        toxicityScore: market.toxicityScore,
+        feedSpreadBps: btc.feedSpreadBps,
+      },
+      sizing: {
+        kellyFraction: 0.1,
+        requestedUsd: sizeUsd,
+        approvedUsd,
+      },
+      gates: [
+        {
+          gateName: 'Operator Force Entry Override',
+          passed: true,
+          detail: 'Manual Telegram /forcelong or /forceshort override authorized',
+        },
+      ],
+    });
+
+    const strat = this.strategies[0];
+    const executor: PositionExecutorRecord = {
+      id: execId,
+      traceId,
+      controllerId: strat.id,
+      controllerName: 'Force Entry (RPC)',
+      marketId: market.id,
+      marketQuestion: market.question,
+      side,
+      status: 'ACTIVE',
+      entryPrice,
+      markPrice: entryPrice,
+      peakPrice: entryPrice,
+      sizeUsd: approvedUsd,
+      shares: Math.round((approvedUsd / Math.max(0.03, entryPrice)) * 100) / 100,
+      unrealizedPnlUsd: 0,
+      unrealizedPnlPct: 0,
+      realizedPnlUsd: null,
+      openedAt: now,
+      closedAt: null,
+      closeReason: null,
+      tripleBarrier: { ...strat.tripleBarrier },
+      trailingStopPrice: null,
+    };
+    this.activeExecutors.unshift(executor);
+    this.recalculatePortfolio(now);
+    return executor;
+  }
+
+  public injectCatalyst(headline: string, sentiment: 'bullish' | 'bearish'): NewsCatalystEvent {
+    const ev: NewsCatalystEvent = {
+      id: `manual-cat-${Date.now()}`,
+      timestamp: Date.now(),
+      source: 'Operator Event Trigger',
+      headline,
+      sentiment,
+      impactScore: 0.84,
+      marketTag: 'BTC 5m',
+    };
+    this.scanner.pushCatalyst(ev);
+    return ev;
+  }
+
+  public findTraceOrExecutor(refId: string): {
+    trace?: DecisionTrace;
+    executor?: PositionExecutorRecord;
+  } {
+    const clean = refId.trim().toLowerCase();
+    const executor =
+      this.activeExecutors.find((e) => e.id.toLowerCase() === clean || e.traceId.toLowerCase() === clean) ??
+      this.closedExecutors.find((e) => e.id.toLowerCase() === clean || e.traceId.toLowerCase() === clean);
+    const trace =
+      (executor ? this.traces.find((t) => t.id === executor.traceId) : undefined) ??
+      this.traces.find((t) => t.id.toLowerCase() === clean) ??
+      this.traces[0];
+    return { trace, executor };
+  }
+
+  public exportConfigBundle(): Record<string, unknown> {
+    return {
+      exportedAt: new Date().toISOString(),
+      architecture: 'PolyPulse Hybrid (Hummingbot V2 Controller-Executor + Freqtrade Protections)',
+      executionMode: this.engine.mode,
+      strategies: this.strategies,
+      protections: this.protections.getConfig(),
+    };
+  }
+
+  public getSnapshot(): EngineSnapshot {
+    return {
+      engine: { ...this.engine },
+      btc: this.aggregator.getState(),
+      feeds: [...this.aggregator.getFeedStatuses(), ...this.scanner.getFeedStatuses()],
+      markets: this.scanner.getMarkets(),
+      strategies: structuredClone(this.strategies),
+      strategyMetrics: structuredClone(this.strategyMetrics),
+      activeExecutors: this.activeExecutors.map((e) => ({ ...e })),
+      closedExecutors: this.closedExecutors.slice(0, 40).map((e) => ({ ...e })),
+      traces: this.traces.slice(0, 60).map((t) => ({ ...t })),
+      protections: this.protections.getConfig(),
+      locks: this.protections.getActiveLocks(),
+      telegram: this.telegramStatusProvider(),
+      telegramLog: this.telegramLogProvider(),
+      clob: this.clobAdapter.getStatus(),
+      catalysts: this.scanner.getCatalysts(),
+      equityCurve: this.equityCurve.slice(-80),
+    };
+  }
+}

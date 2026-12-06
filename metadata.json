@@ -1,0 +1,6 @@
+{
+  "name": "PolyPulse",
+  "description": "Modular high-frequency Polymarket trading engine and institutional command center with Hummingbot V2 executors, Freqtrade protections, trade reasoning, and two-way Telegram RPC.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,486 @@
+import type {
+  AggregatedBtcState,
+  NewsCatalystEvent,
+  PolymarketContract,
+  StrategyControllerConfig,
+  StrategyId,
+} from '../../shared/types.ts';
+
+export interface ControllerIntent {
+  controllerId: StrategyId;
+  marketId: string;
+  action: 'BUY_YES' | 'BUY_NO' | 'QUOTE_MM' | 'ARB_PAIR';
+  side: 'YES' | 'NO' | 'ARB_BOTH';
+  entryPrice: number;
+  modelProb: number;
+  marketImpliedProb: number;
+  rawEdgePct: number;
+  netEdgePct: number;
+  summary: string;
+}
+
+export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
+  {
+    id: 'btc_latency_scalp',
+    name: 'BTC 5m/15m Latency Scalp',
+    shortName: 'BTC Latency',
+    category: 'Directional HFT',
+    origin: 'Upgraded Repo',
+    description:
+      'Detects multi-exchange BTC spot velocity and distance to Price-to-Beat before Polymarket CLOB odds adjust.',
+    enabled: true,
+    maxAllocationUsd: 450,
+    minEdgePct: 0.014,
+    cooldownSec: 12,
+    maxSpreadBps: 360,
+    kellyMultiplier: 0.25,
+    tripleBarrier: {
+      takeProfitPct: 0.048,
+      stopLossPct: 0.032,
+      trailingActivationPct: 0.022,
+      trailingDeltaPct: 0.011,
+      timeLimitSec: 95,
+    },
+  },
+  {
+    id: 'clob_market_maker',
+    name: 'Hummingbot PMM Dynamic (Avellaneda-Stoikov)',
+    shortName: 'PMM Dynamic',
+    category: 'Market Making',
+    origin: 'Hummingbot V2',
+    description:
+      'Hummingbot pmm_dynamic + Avellaneda-Stoikov reservation-price skew using live NATR volatility spread scaling and VPIN toxicity guards.',
+    enabled: true,
+    maxAllocationUsd: 350,
+    minEdgePct: 0.008,
+    cooldownSec: 16,
+    maxSpreadBps: 450,
+    kellyMultiplier: 0.2,
+    tripleBarrier: {
+      takeProfitPct: 0.026,
+      stopLossPct: 0.022,
+      trailingActivationPct: 0.014,
+      trailingDeltaPct: 0.007,
+      timeLimitSec: 120,
+    },
+  },
+  {
+    id: 'yes_no_parity_arb',
+    name: 'XEMM & Yes/No Parity Arbitrage',
+    shortName: 'XEMM / Parity',
+    category: 'Arbitrage',
+    origin: 'Cross-Venue Arb',
+    description:
+      'Captures YES_ask + NO_ask < $1.00 structural arbitrage and Hummingbot XEMM cross-window 5m vs 15m implied odds divergences.',
+    enabled: true,
+    maxAllocationUsd: 500,
+    minEdgePct: 0.005,
+    cooldownSec: 10,
+    maxSpreadBps: 420,
+    kellyMultiplier: 0.35,
+    tripleBarrier: {
+      takeProfitPct: 0.018,
+      stopLossPct: 0.012,
+      trailingActivationPct: 0.01,
+      trailingDeltaPct: 0.004,
+      timeLimitSec: 80,
+    },
+  },
+  {
+    id: 'ofi_microstructure',
+    name: 'Order Book Imbalance Momentum',
+    shortName: 'OFI Micro',
+    category: 'Microstructure',
+    origin: 'Microstructure V2',
+    description:
+      'Reads multi-level Polymarket CLOB bid/ask pressure (OFI) and spot acceleration to front-run short-horizon sweeps.',
+    enabled: true,
+    maxAllocationUsd: 400,
+    minEdgePct: 0.012,
+    cooldownSec: 15,
+    maxSpreadBps: 340,
+    kellyMultiplier: 0.22,
+    tripleBarrier: {
+      takeProfitPct: 0.04,
+      stopLossPct: 0.028,
+      trailingActivationPct: 0.018,
+      trailingDeltaPct: 0.009,
+      timeLimitSec: 75,
+    },
+  },
+  {
+    id: 'news_event_sniper',
+    name: 'News & Sentiment Event Sniper',
+    shortName: 'Event Sniper',
+    category: 'Event Catalyst',
+    origin: 'Event Engine',
+    description:
+      'Snipes rapid repricing impulses triggered by cross-venue liquidation sweeps and high-impact macro/crypto catalysts.',
+    enabled: true,
+    maxAllocationUsd: 380,
+    minEdgePct: 0.015,
+    cooldownSec: 20,
+    maxSpreadBps: 480,
+    kellyMultiplier: 0.2,
+    tripleBarrier: {
+      takeProfitPct: 0.055,
+      stopLossPct: 0.035,
+      trailingActivationPct: 0.025,
+      trailingDeltaPct: 0.012,
+      timeLimitSec: 110,
+    },
+  },
+  {
+    id: 'hb_macd_bb_v1',
+    name: 'Hummingbot MACD + Bollinger V1',
+    shortName: 'MACD-BB V1',
+    category: 'Directional HFT',
+    origin: 'Hummingbot V2',
+    description:
+      'Hummingbot directional_trading.macd_bb_v1: requires concurrent MACD histogram trend crossover and Bollinger Band %B volatility breakout.',
+    enabled: true,
+    maxAllocationUsd: 420,
+    minEdgePct: 0.011,
+    cooldownSec: 14,
+    maxSpreadBps: 380,
+    kellyMultiplier: 0.24,
+    tripleBarrier: {
+      takeProfitPct: 0.044,
+      stopLossPct: 0.028,
+      trailingActivationPct: 0.02,
+      trailingDeltaPct: 0.01,
+      timeLimitSec: 90,
+    },
+  },
+  {
+    id: 'ft_supertrend_rsi',
+    name: 'Freqtrade Supertrend + RSI Confluence',
+    shortName: 'FT Supertrend',
+    category: 'Freqtrade Confluence',
+    origin: 'Freqtrade Core',
+    description:
+      'Freqtrade flagship Supertrend + Multi-EMA + Wilder RSI-14 filter (inspired by NostalgiaForInfinity): enters only when trend flips with non-exhausted RSI.',
+    enabled: true,
+    maxAllocationUsd: 400,
+    minEdgePct: 0.012,
+    cooldownSec: 16,
+    maxSpreadBps: 380,
+    kellyMultiplier: 0.23,
+    tripleBarrier: {
+      takeProfitPct: 0.046,
+      stopLossPct: 0.03,
+      trailingActivationPct: 0.021,
+      trailingDeltaPct: 0.01,
+      timeLimitSec: 105,
+    },
+  },
+  {
+    id: 'hb_grid_strike',
+    name: 'Hummingbot Grid Strike Mean Reversion',
+    shortName: 'Grid Strike',
+    category: 'Hummingbot Grid',
+    origin: 'Hummingbot V2',
+    description:
+      'Hummingbot generic.grid_strike: captures sharp CLOB probability overshoots outside fair-value Bollinger bands as independent TripleBarrier grid legs.',
+    enabled: true,
+    maxAllocationUsd: 340,
+    minEdgePct: 0.01,
+    cooldownSec: 15,
+    maxSpreadBps: 420,
+    kellyMultiplier: 0.2,
+    tripleBarrier: {
+      takeProfitPct: 0.032,
+      stopLossPct: 0.024,
+      trailingActivationPct: 0.015,
+      trailingDeltaPct: 0.008,
+      timeLimitSec: 85,
+    },
+  },
+];
+
+const MODELED_FEE_PCT = 0.0025; // 25 bps effective CLOB taker + slippage buffer
+
+/**
+ * Evaluates all 8 modular Strategy Controllers (User Repo + Hummingbot V2 + Freqtrade Core)
+ * against live aggregated BTC state, technical indicators, Polymarket contracts, and catalysts.
+ */
+export function evaluateStrategyControllers(params: {
+  strategies: StrategyControllerConfig[];
+  btc: AggregatedBtcState;
+  markets: PolymarketContract[];
+  catalysts: NewsCatalystEvent[];
+}): ControllerIntent[] {
+  const { strategies, btc, markets, catalysts } = params;
+  const intents: ControllerIntent[] = [];
+  const now = Date.now();
+  const ind = btc.indicators;
+
+  const btc5m = markets.find((m) => m.id === 'pm-btc-5m-updown');
+  const btc15m = markets.find((m) => m.id === 'pm-btc-15m-updown');
+
+  for (const strat of strategies) {
+    if (!strat.enabled) continue;
+
+    // 1. BTC 5m/15m Latency Scalp (Upgraded from user's btc_scalp.py)
+    if (strat.id === 'btc_latency_scalp') {
+      for (const m of [btc5m, btc15m]) {
+        if (!m || m.secondsRemaining < 22) continue;
+        const upRawEdge = m.modelUpProb - m.yesAsk;
+        const downRawEdge = 1 - m.modelUpProb - m.noAsk;
+
+        if (upRawEdge > downRawEdge && upRawEdge > 0.006) {
+          const netEdge = upRawEdge - MODELED_FEE_PCT;
+          const dist = btc.medianPrice - m.priceToBeat;
+          intents.push({
+            controllerId: strat.id,
+            marketId: m.id,
+            action: 'BUY_YES',
+            side: 'YES',
+            entryPrice: m.yesAsk,
+            modelProb: m.modelUpProb,
+            marketImpliedProb: m.yesAsk,
+            rawEdgePct: upRawEdge,
+            netEdgePct: netEdge,
+            summary: `Spot $${btc.medianPrice.toFixed(1)} (${dist >= 0 ? '+' : ''}$${dist.toFixed(1)} vs beat) velocity ${btc.velocityPerSec >= 0 ? '+' : ''}$${btc.velocityPerSec.toFixed(1)}/s implies ${(m.modelUpProb * 100).toFixed(1)}% UP vs ${(m.yesAsk * 100).toFixed(1)}% CLOB ask.`,
+          });
+        } else if (downRawEdge > 0.006) {
+          const netEdge = downRawEdge - MODELED_FEE_PCT;
+          const dist = btc.medianPrice - m.priceToBeat;
+          intents.push({
+            controllerId: strat.id,
+            marketId: m.id,
+            action: 'BUY_NO',
+            side: 'NO',
+            entryPrice: m.noAsk,
+            modelProb: 1 - m.modelUpProb,
+            marketImpliedProb: m.noAsk,
+            rawEdgePct: downRawEdge,
+            netEdgePct: netEdge,
+            summary: `Spot $${btc.medianPrice.toFixed(1)} (${dist >= 0 ? '+' : ''}$${dist.toFixed(1)} vs beat) velocity ${btc.velocityPerSec.toFixed(1)}/s implies ${((1 - m.modelUpProb) * 100).toFixed(1)}% DOWN vs ${(m.noAsk * 100).toFixed(1)}% CLOB ask.`,
+          });
+        }
+      }
+    }
+
+    // 2. Hummingbot PMM Dynamic + Avellaneda-Stoikov Spread Market Maker
+    if (strat.id === 'clob_market_maker') {
+      for (const m of markets) {
+        if (m.secondsRemaining < 45) continue;
+        const spreadDollars = m.yesAsk - m.yesBid;
+        const dynamicSpreadFloor = Math.max(0.008, ind.natrPct * 0.08);
+        if (spreadDollars >= dynamicSpreadFloor && m.toxicityScore < 0.55) {
+          const leanYes = m.modelUpProb >= m.yesMid;
+          // Avellaneda-Stoikov reservation skew toward fair value
+          const reservationSkew = Math.min(0.004, Math.abs(m.modelUpProb - m.yesMid) * 0.35);
+          const quotePrice = leanYes
+            ? Math.min(m.yesAsk - 0.002, m.yesBid + 0.0025 + reservationSkew)
+            : Math.min(m.noAsk - 0.002, m.noBid + 0.0025 + reservationSkew);
+          const fairSide = leanYes ? m.modelUpProb : 1 - m.modelUpProb;
+          const rawEdge = spreadDollars * 0.6 + Math.max(0, fairSide - quotePrice);
+          const netEdge = rawEdge - 0.001;
+          intents.push({
+            controllerId: strat.id,
+            marketId: m.id,
+            action: 'QUOTE_MM',
+            side: leanYes ? 'YES' : 'NO',
+            entryPrice: Math.round(quotePrice * 1000) / 1000,
+            modelProb: fairSide,
+            marketImpliedProb: quotePrice,
+            rawEdgePct: rawEdge,
+            netEdgePct: netEdge,
+            summary: `PMM Dynamic (NATR ${ind.natrPct.toFixed(3)}%, spread ${m.spreadBps} bps, VPIN ${(m.toxicityScore * 100).toFixed(0)}%) posting Avellaneda-skewed maker quote at $${quotePrice.toFixed(3)}.`,
+          });
+        }
+      }
+    }
+
+    // 3. XEMM & Yes/No Parity Arbitrage
+    if (strat.id === 'yes_no_parity_arb') {
+      for (const m of markets) {
+        if (m.paritySumAsk < 0.997) {
+          const rawEdge = 1 - m.paritySumAsk;
+          const netEdge = rawEdge - MODELED_FEE_PCT * 0.6;
+          intents.push({
+            controllerId: strat.id,
+            marketId: m.id,
+            action: 'ARB_PAIR',
+            side: 'ARB_BOTH',
+            entryPrice: m.paritySumAsk / 2,
+            modelProb: 1.0,
+            marketImpliedProb: m.paritySumAsk,
+            rawEdgePct: rawEdge,
+            netEdgePct: netEdge,
+            summary: `YES ask ($${m.yesAsk.toFixed(3)}) + NO ask ($${m.noAsk.toFixed(3)}) = $${m.paritySumAsk.toFixed(4)} < $1.000 parity; locking ${(rawEdge * 100).toFixed(2)}% structural spread.`,
+          });
+        }
+      }
+
+      if (btc5m && btc15m && btc5m.secondsRemaining > 35 && btc15m.secondsRemaining > 60) {
+        const div = btc5m.modelUpProb - btc15m.yesMid;
+        if (Math.abs(div) > 0.032 && Math.sign(btc.velocityPerSec) === Math.sign(div)) {
+          const buyYes = div > 0;
+          const entry = buyYes ? btc15m.yesAsk : btc15m.noAsk;
+          const rawEdge = Math.abs(div) * 0.55;
+          intents.push({
+            controllerId: strat.id,
+            marketId: btc15m.id,
+            action: buyYes ? 'BUY_YES' : 'BUY_NO',
+            side: buyYes ? 'YES' : 'NO',
+            entryPrice: entry,
+            modelProb: buyYes ? btc15m.modelUpProb : 1 - btc15m.modelUpProb,
+            marketImpliedProb: entry,
+            rawEdgePct: rawEdge,
+            netEdgePct: rawEdge - MODELED_FEE_PCT,
+            summary: `XEMM cross-window divergence: 5m fair UP (${(btc5m.modelUpProb * 100).toFixed(1)}%) leads 15m CLOB (${(btc15m.yesMid * 100).toFixed(1)}%) by ${(Math.abs(div) * 100).toFixed(1)}%.`,
+          });
+        }
+      }
+    }
+
+    // 4. Order Book Imbalance (OFI) & Microstructure Momentum
+    if (strat.id === 'ofi_microstructure') {
+      for (const m of markets) {
+        if (m.secondsRemaining < 25) continue;
+        if (Math.abs(m.ofiScore) >= 0.34) {
+          const buyYes = m.ofiScore > 0;
+          const entry = buyYes ? m.yesAsk : m.noAsk;
+          const modelSideProb = Math.min(
+            0.96,
+            (buyYes ? m.yesMid : m.noMid) + Math.abs(m.ofiScore) * 0.048,
+          );
+          const rawEdge = modelSideProb - entry;
+          const netEdge = rawEdge - MODELED_FEE_PCT;
+          if (rawEdge > 0.005) {
+            intents.push({
+              controllerId: strat.id,
+              marketId: m.id,
+              action: buyYes ? 'BUY_YES' : 'BUY_NO',
+              side: buyYes ? 'YES' : 'NO',
+              entryPrice: entry,
+              modelProb: modelSideProb,
+              marketImpliedProb: entry,
+              rawEdgePct: rawEdge,
+              netEdgePct: netEdge,
+              summary: `CLOB depth imbalance OFI ${m.ofiScore >= 0 ? '+' : ''}${(m.ofiScore * 100).toFixed(0)}% shows heavy ${buyYes ? 'bid' : 'ask'} replenishment with tight ${m.spreadBps} bps spread.`,
+            });
+          }
+        }
+      }
+    }
+
+    // 5. News & Sentiment Event-Driven Sniper
+    if (strat.id === 'news_event_sniper') {
+      const freshCatalyst = catalysts.find((c) => now - c.timestamp < 24_000 && c.impactScore >= 0.45);
+      if (freshCatalyst && btc5m && btc5m.secondsRemaining > 25) {
+        const buyYes = freshCatalyst.sentiment === 'bullish';
+        const entry = buyYes ? btc5m.yesAsk : btc5m.noAsk;
+        const boost = freshCatalyst.impactScore * 0.055;
+        const modelSideProb = Math.min(0.95, (buyYes ? btc5m.modelUpProb : 1 - btc5m.modelUpProb) + boost);
+        const rawEdge = modelSideProb - entry;
+        const netEdge = rawEdge - MODELED_FEE_PCT;
+        intents.push({
+          controllerId: strat.id,
+          marketId: btc5m.id,
+          action: buyYes ? 'BUY_YES' : 'BUY_NO',
+          side: buyYes ? 'YES' : 'NO',
+          entryPrice: entry,
+          modelProb: modelSideProb,
+          marketImpliedProb: entry,
+          rawEdgePct: rawEdge,
+          netEdgePct: netEdge,
+          summary: `Catalyst sniper triggered (${freshCatalyst.source}, impact ${(freshCatalyst.impactScore * 100).toFixed(0)}%): "${freshCatalyst.headline}".`,
+        });
+      }
+    }
+
+    // 6. Hummingbot V2 directional_trading.macd_bb_v1 (MACD Histogram + Bollinger %B)
+    if (strat.id === 'hb_macd_bb_v1' && btc5m && btc5m.secondsRemaining > 28) {
+      const bullishConfluence = ind.macdHist > 0.35 && ind.bbPercentB > 0.62 && ind.bbPercentB < 0.98;
+      const bearishConfluence = ind.macdHist < -0.35 && ind.bbPercentB < 0.38 && ind.bbPercentB > 0.02;
+      if (bullishConfluence || bearishConfluence) {
+        const buyYes = bullishConfluence;
+        const entry = buyYes ? btc5m.yesAsk : btc5m.noAsk;
+        const boost = Math.min(0.045, Math.abs(ind.macdHist) * 0.015 + Math.abs(ind.bbPercentB - 0.5) * 0.04);
+        const modelSideProb = Math.min(0.95, (buyYes ? btc5m.modelUpProb : 1 - btc5m.modelUpProb) + boost);
+        const rawEdge = modelSideProb - entry;
+        const netEdge = rawEdge - MODELED_FEE_PCT;
+        if (rawEdge > 0.006) {
+          intents.push({
+            controllerId: strat.id,
+            marketId: btc5m.id,
+            action: buyYes ? 'BUY_YES' : 'BUY_NO',
+            side: buyYes ? 'YES' : 'NO',
+            entryPrice: entry,
+            modelProb: modelSideProb,
+            marketImpliedProb: entry,
+            rawEdgePct: rawEdge,
+            netEdgePct: netEdge,
+            summary: `Hummingbot MACD-BB V1 ${buyYes ? 'bullish' : 'bearish'} breakout: MACD hist ${ind.macdHist >= 0 ? '+' : ''}${ind.macdHist.toFixed(2)} + Bollinger %B ${(ind.bbPercentB * 100).toFixed(0)}% (width ${ind.bbWidthBps.toFixed(1)} bps).`,
+          });
+        }
+      }
+    }
+
+    // 7. Freqtrade Flagship Supertrend + Multi-EMA + Wilder RSI-14 Confluence
+    if (strat.id === 'ft_supertrend_rsi' && btc15m && btc15m.secondsRemaining > 40) {
+      const emaBull = btc.emaFast > btc.emaSlow;
+      const bullSetup = ind.supertrendDir === 1 && emaBull && ind.rsi14 >= 52 && ind.rsi14 <= 74;
+      const bearSetup = ind.supertrendDir === -1 && !emaBull && ind.rsi14 <= 48 && ind.rsi14 >= 26;
+      if (bullSetup || bearSetup) {
+        const buyYes = bullSetup;
+        const entry = buyYes ? btc15m.yesAsk : btc15m.noAsk;
+        const rsiMomentum = Math.abs(ind.rsi14 - 50) / 500;
+        const modelSideProb = Math.min(0.95, (buyYes ? btc15m.modelUpProb : 1 - btc15m.modelUpProb) + 0.014 + rsiMomentum);
+        const rawEdge = modelSideProb - entry;
+        const netEdge = rawEdge - MODELED_FEE_PCT;
+        if (rawEdge > 0.006) {
+          intents.push({
+            controllerId: strat.id,
+            marketId: btc15m.id,
+            action: buyYes ? 'BUY_YES' : 'BUY_NO',
+            side: buyYes ? 'YES' : 'NO',
+            entryPrice: entry,
+            modelProb: modelSideProb,
+            marketImpliedProb: entry,
+            rawEdgePct: rawEdge,
+            netEdgePct: netEdge,
+            summary: `Freqtrade Supertrend (${ind.supertrendDir > 0 ? 'UP' : 'DOWN'}) + EMA(5/15) alignment with healthy RSI-14 at ${ind.rsi14.toFixed(1)} (not exhausted).`,
+          });
+        }
+      }
+    }
+
+    // 8. Hummingbot V2 generic.grid_strike (Bollinger Overshoot Probability Grid)
+    if (strat.id === 'hb_grid_strike') {
+      for (const m of [btc5m, btc15m]) {
+        if (!m || m.secondsRemaining < 35) continue;
+        // Look for sharp temporary overshoot against fair value or Bollinger extreme mean reversion
+        const extremeLow = ind.bbPercentB <= 0.14 && ind.rsi14 < 36;
+        const extremeHigh = ind.bbPercentB >= 0.86 && ind.rsi14 > 64;
+        if (extremeLow || extremeHigh) {
+          const buyYes = extremeLow; // Fade extreme lower band stretch back to mean
+          const entry = buyYes ? m.yesAsk : m.noAsk;
+          const modelSideProb = Math.min(0.94, (buyYes ? m.yesMid : m.noMid) + 0.024);
+          const rawEdge = modelSideProb - entry;
+          const netEdge = rawEdge - MODELED_FEE_PCT;
+          if (rawEdge > 0.005) {
+            intents.push({
+              controllerId: strat.id,
+              marketId: m.id,
+              action: buyYes ? 'BUY_YES' : 'BUY_NO',
+              side: buyYes ? 'YES' : 'NO',
+              entryPrice: entry,
+              modelProb: modelSideProb,
+              marketImpliedProb: entry,
+              rawEdgePct: rawEdge,
+              netEdgePct: netEdge,
+              summary: `Hummingbot Grid Strike leg triggered on ${extremeLow ? 'lower' : 'upper'} Bollinger extreme (%B ${(ind.bbPercentB * 100).toFixed(0)}%, RSI ${ind.rsi14.toFixed(1)}) fading overshoot back toward fair mean.`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return intents;
+}

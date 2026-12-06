@@ -1,0 +1,304 @@
+import 'dotenv/config';
+import express from 'express';
+import http from 'http';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { WebSocketServer, WebSocket } from 'ws';
+import { z } from 'zod';
+import { PolyPulseEngine } from './src/server/engine/hftEngine.ts';
+import { TelegramRpcService } from './src/server/telegram/telegramRpc.ts';
+import type { StrategyId } from './src/shared/types.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const STRATEGY_IDS = [
+  'btc_latency_scalp',
+  'clob_market_maker',
+  'yes_no_parity_arb',
+  'ofi_microstructure',
+  'news_event_sniper',
+  'hb_macd_bb_v1',
+  'ft_supertrend_rsi',
+  'hb_grid_strike',
+] as const;
+
+const masterControlSchema = z.object({
+  action: z.enum(['arm', 'disarm', 'stop_entry', 'kill', 'reset_kill']),
+});
+
+const strategyPatchSchema = z.object({
+  enabled: z.boolean().optional(),
+  maxAllocationUsd: z.number().min(25).max(5000).optional(),
+  minEdgePct: z.number().min(0.001).max(0.25).optional(),
+  cooldownSec: z.number().min(2).max(300).optional(),
+  maxSpreadBps: z.number().min(20).max(1500).optional(),
+  kellyMultiplier: z.number().min(0.05).max(1.0).optional(),
+  tripleBarrier: z
+    .object({
+      takeProfitPct: z.number().min(0.005).max(0.5).optional(),
+      stopLossPct: z.number().min(0.005).max(0.5).optional(),
+      trailingActivationPct: z.number().min(0.003).max(0.3).optional(),
+      trailingDeltaPct: z.number().min(0.002).max(0.2).optional(),
+      timeLimitSec: z.number().min(15).max(900).optional(),
+    })
+    .optional(),
+});
+
+const protectionPatchSchema = z.object({
+  stoplossGuard: z
+    .object({
+      enabled: z.boolean().optional(),
+      lookbackSec: z.number().min(60).max(7200).optional(),
+      tradeLimit: z.number().min(1).max(20).optional(),
+      stopDurationSec: z.number().min(15).max(3600).optional(),
+      onlyPerMarket: z.boolean().optional(),
+    })
+    .optional(),
+  maxDrawdown: z
+    .object({
+      enabled: z.boolean().optional(),
+      maxDrawdownPct: z.number().min(0.5).max(50).optional(),
+      stopDurationSec: z.number().min(30).max(3600).optional(),
+    })
+    .optional(),
+  cooldownPeriod: z
+    .object({
+      enabled: z.boolean().optional(),
+      cooldownSec: z.number().min(0).max(600).optional(),
+    })
+    .optional(),
+  exposureCap: z
+    .object({
+      enabled: z.boolean().optional(),
+      maxTotalExposureUsd: z.number().min(100).max(50000).optional(),
+      maxConcurrentPositions: z.number().min(1).max(25).optional(),
+      maxSinglePositionUsd: z.number().min(25).max(10000).optional(),
+    })
+    .optional(),
+  toxicityShield: z
+    .object({
+      enabled: z.boolean().optional(),
+      maxToxicityScore: z.number().min(0.2).max(0.99).optional(),
+      maxFeedDivergenceBps: z.number().min(2).max(200).optional(),
+    })
+    .optional(),
+});
+
+const telegramCommandSchema = z.object({
+  command: z.string().min(1).max(200),
+});
+
+const telegramPrefsSchema = z.object({
+  alertsEnabled: z.boolean().optional(),
+  alertOnEntry: z.boolean().optional(),
+  alertOnExit: z.boolean().optional(),
+  alertOnProtection: z.boolean().optional(),
+});
+
+const catalystInjectSchema = z.object({
+  headline: z.string().min(4).max(160),
+  sentiment: z.enum(['bullish', 'bearish']),
+});
+
+async function startServer(): Promise<void> {
+  const app = express();
+  app.use(express.json({ limit: '256kb' }));
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  const engine = new PolyPulseEngine();
+
+  const broadcastState = (): void => {
+    if (wss.clients.size === 0) return;
+    const payload = JSON.stringify({
+      type: 'snapshot',
+      data: engine.getSnapshot(),
+    });
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(payload);
+      }
+    }
+  };
+
+  const telegramRpc = new TelegramRpcService(engine, broadcastState);
+  engine.setTelegramProviders(
+    () => telegramRpc.getStatus(),
+    () => telegramRpc.getLog(),
+  );
+  engine.setCallbacks({
+    onAlert: (kind, msg, meta) => telegramRpc.dispatchAlert(kind, msg, meta),
+  });
+
+  engine.start();
+  telegramRpc.start();
+
+  // Coalesced Cold-Plane WebSocket push every 350ms so UI stays ultra-smooth without touching Hot Loop
+  const broadcastTimer = setInterval(broadcastState, 350);
+
+  wss.on('connection', (ws) => {
+    ws.send(
+      JSON.stringify({
+        type: 'snapshot',
+        data: engine.getSnapshot(),
+      }),
+    );
+  });
+
+  // --- REST API Routes ---
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, uptimeSec: engine.getSnapshot().engine.uptimeSec });
+  });
+
+  app.get('/api/state', (_req, res) => {
+    res.json(engine.getSnapshot());
+  });
+
+  app.post('/api/engine/master', (req, res) => {
+    const parsed = masterControlSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid master control action' });
+      return;
+    }
+    const result = engine.setMasterControl(parsed.data.action);
+    broadcastState();
+    res.json({ ok: true, ...result });
+  });
+
+  app.patch('/api/strategies/:id', (req, res) => {
+    const id = req.params.id as StrategyId;
+    if (!STRATEGY_IDS.includes(id)) {
+      res.status(404).json({ ok: false, error: 'Unknown strategy controller ID' });
+      return;
+    }
+    const parsed = strategyPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid strategy configuration values' });
+      return;
+    }
+    const updated = engine.updateStrategy(id, parsed.data);
+    broadcastState();
+    res.json({ ok: true, strategy: updated });
+  });
+
+  app.post('/api/executors/:id/close', (req, res) => {
+    const closed = engine.closeExecutor(req.params.id, 'Dashboard Manual Force Exit');
+    if (!closed) {
+      res.status(404).json({ ok: false, error: 'Active executor not found' });
+      return;
+    }
+    broadcastState();
+    res.json({ ok: true, executor: closed });
+  });
+
+  app.post('/api/executors/flatten', (_req, res) => {
+    const count = engine.flattenAll('Dashboard Flatten All');
+    broadcastState();
+    res.json({ ok: true, closedCount: count });
+  });
+
+  app.patch('/api/protections', (req, res) => {
+    const parsed = protectionPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid protection parameters' });
+      return;
+    }
+    const updated = engine.protections.updateConfig(parsed.data as never);
+    broadcastState();
+    res.json({ ok: true, protections: updated });
+  });
+
+  app.delete('/api/locks/:target', (req, res) => {
+    const removed = engine.protections.unlock(req.params.target);
+    broadcastState();
+    res.json({ ok: true, removed });
+  });
+
+  app.post('/api/telegram/command', (req, res) => {
+    const parsed = telegramCommandSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid command text' });
+      return;
+    }
+    const reply = telegramRpc.executeCommand(parsed.data.command, 'console');
+    broadcastState();
+    res.json({ ok: true, reply });
+  });
+
+  app.patch('/api/telegram/prefs', (req, res) => {
+    const parsed = telegramPrefsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid Telegram alert preferences' });
+      return;
+    }
+    const status = telegramRpc.updatePrefs(parsed.data);
+    broadcastState();
+    res.json({ ok: true, telegram: status });
+  });
+
+  app.post('/api/catalysts/inject', (req, res) => {
+    const parsed = catalystInjectSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid catalyst payload' });
+      return;
+    }
+    const catalyst = engine.injectCatalyst(parsed.data.headline, parsed.data.sentiment);
+    broadcastState();
+    res.json({ ok: true, catalyst });
+  });
+
+  app.get('/api/clob/verify', async (_req, res) => {
+    const status = await engine.clobAdapter.initializeAndVerify();
+    broadcastState();
+    res.json({ ok: true, clob: status });
+  });
+
+  app.post('/api/clob/verify', async (_req, res) => {
+    const status = await engine.clobAdapter.initializeAndVerify();
+    broadcastState();
+    res.json({ ok: true, clob: status });
+  });
+
+  app.get('/api/export/config', (_req, res) => {
+    const bundle = engine.exportConfigBundle();
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', 'attachment; filename="polypulse-config.json"');
+    res.send(JSON.stringify(bundle, null, 2));
+  });
+
+  // --- Vite Middleware (Dev) or Static Assets (Prod) ---
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`PolyPulse HFT Server listening on http://0.0.0.0:${PORT}`);
+  });
+
+  const shutdown = (): void => {
+    clearInterval(broadcastTimer);
+    telegramRpc.stop();
+    engine.stop();
+    wss.close();
+    server.close();
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+void startServer();
