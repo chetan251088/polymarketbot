@@ -286,12 +286,15 @@ export class TelegramRpcService {
 
       case '/status': {
         const isTable = arg.toLowerCase() === 'table';
+        const isLiveClob = snap.clob.executionMode === 'live';
         const stateStr = e.killSwitchEngaged
           ? 'KILL SWITCH ENGAGED'
           : e.armed
             ? e.mode === 'stop_entry'
               ? 'STOP-ENTRY DRAIN'
-              : 'ARMED (PAPER LIVE-FEED)'
+              : isLiveClob
+                ? 'ARMED (LIVE CLOB)'
+                : 'ARMED (PAPER LIVE-FEED)'
             : 'STANDBY (STOPPED)';
 
         if (isTable) {
@@ -362,8 +365,9 @@ export class TelegramRpcService {
       }
 
       case '/balance': {
+        const modeLabel = snap.clob.executionMode === 'live' ? 'LIVE CLOB' : 'PAPER LIVE-FEED';
         reply = [
-          `PORTFOLIO BALANCE (PAPER LIVE-FEED)`,
+          `PORTFOLIO BALANCE (${modeLabel})`,
           `Starting Capital: $${e.startingEquityUsd.toFixed(2)}`,
           `Total Equity:     $${e.equityUsd.toFixed(2)}`,
           `Available Cash:   $${e.availableCashUsd.toFixed(2)}`,
@@ -584,9 +588,10 @@ export class TelegramRpcService {
       }
 
       case '/forceenter': {
+        const execLabel = snap.clob.executionMode === 'live' ? 'LIVE CLOB' : 'Paper';
         reply = [
           'INTERACTIVE FORCE ENTRY (FREQTRADE RPC)',
-          'Select direction and BTC window to spawn a live Paper PositionExecutor governed by TripleBarrier exits:',
+          `Select direction and BTC window to spawn a ${execLabel} PositionExecutor governed by TripleBarrier exits:`,
         ].join('\n');
         inlineKeyboard = [
           [
@@ -1009,7 +1014,8 @@ export class TelegramRpcService {
       case '/arm': {
         this.engine.setMasterControl('arm');
         this.onMutation();
-        reply = `Engine ARMED in Paper Live-Feed mode. ${snap.strategies.filter((s) => s.enabled).length} Strategy Controllers active.`;
+        const modeText = snap.clob.executionMode === 'live' ? 'LIVE CLOB' : 'Paper Live-Feed';
+        reply = `Engine ARMED in ${modeText} mode. ${snap.strategies.filter((s) => s.enabled).length} Strategy Controllers active.`;
         inlineKeyboard = [
           [
             { label: 'Status Table', command: '/status table', tone: 'accent' },

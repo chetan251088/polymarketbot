@@ -1,18 +1,19 @@
 import {
-  AssetType,
-  Chain,
-  ClobClient,
-  OrderType,
-  Side,
-  SignatureTypeV2,
-} from '@polymarket/clob-client-v2';
+  OrderSide,
+  createSecureClient,
+  type SecureActions,
+  type SecureClient,
+  type SecureClientOptions,
+  type PublicActions,
+  type Signer,
+} from '@polymarket/client';
 import { createPublicClient, createWalletClient, http, parseAbi } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { polygon } from 'viem/chains';
 import type { PolymarketClobStatus } from '../../shared/types.ts';
 
-const CLOB_HOST = 'https://clob.polymarket.com';
 const POLYGON_USDCE_ADDRESS = '0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174' as const;
+const POLYGON_PUSD_ADDRESS = '0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB' as const;
 const POLYGON_RPCS = [
   'https://polygon-bor-rpc.publicnode.com',
   'https://polygon-rpc.com',
@@ -40,12 +41,6 @@ function normalizeAddress(raw: string): `0x${string}` | null {
   const trimmed = raw.trim();
   if (!/^0x[0-9a-fA-F]{40}$/.test(trimmed)) return null;
   return trimmed as `0x${string}`;
-}
-
-function toSignatureTypeV2(sigType: number): SignatureTypeV2 {
-  if (sigType === 0) return SignatureTypeV2.EOA;
-  if (sigType === 2) return SignatureTypeV2.POLY_GNOSIS_SAFE;
-  return SignatureTypeV2.POLY_PROXY;
 }
 
 /**
@@ -87,9 +82,15 @@ async function fetchOnChainPolygonUsdce(
         chain: polygon,
         transport: http(rpc, { timeout: 4000 }),
       });
-      const [rawBal, code] = await Promise.all([
+      const [rawUsdce, rawPusd, code] = await Promise.all([
         pc.readContract({
           address: POLYGON_USDCE_ADDRESS,
+          abi: ERC20_BALANCE_ABI,
+          functionName: 'balanceOf',
+          args: [address],
+        }),
+        pc.readContract({
+          address: POLYGON_PUSD_ADDRESS,
           abi: ERC20_BALANCE_ABI,
           functionName: 'balanceOf',
           args: [address],
@@ -97,7 +98,7 @@ async function fetchOnChainPolygonUsdce(
         pc.getCode({ address }),
       ]);
       return {
-        balanceUsd: Math.round((Number(rawBal) / 1e6) * 100) / 100,
+        balanceUsd: Math.round(((Number(rawUsdce) + Number(rawPusd)) / 1e6) * 100) / 100,
         isContract: Boolean(code && code !== '0x'),
       };
     } catch {
@@ -108,13 +109,13 @@ async function fetchOnChainPolygonUsdce(
 }
 
 /**
- * Real Polymarket CLOB V2 L1/L2 Authentication & Order Execution Adapter.
- * Uses @polymarket/clob-client-v2 + native viem WalletClient signing.
+ * Real Polymarket CLOB L1/L2 Authentication & Order Execution Adapter.
+ * Uses the official @polymarket/client unified SDK + native viem WalletClient signing.
  * Strictly reads credentials from server-side process.env and never leaks
  * private keys, API keys, secrets, or passphrases to clients or logs.
  */
 export class PolymarketClobAdapter {
-  private client: ClobClient | null = null;
+  private client: SecureClient<PublicActions, SecureActions> | null = null;
   private status: PolymarketClobStatus = {
     privateKeyConfigured: false,
     funderConfigured: false,
@@ -188,139 +189,68 @@ export class PolymarketClobAdapter {
 
     try {
       const account = privateKeyToAccount(normalizedKey);
-      const signer = createWalletClient({
+      const wc = createWalletClient({
         account,
         chain: polygon,
         transport: http(POLYGON_RPCS[0]),
       });
       this.status.signerAddressMasked = maskHexAddress(account.address);
 
-      // Step 1: Use provided L2 API credentials or derive from signer via L1 EIP-712 auth
-      let creds =
+      type EvmSig = Awaited<ReturnType<Signer['signTypedData']>>;
+      const polySigner: Signer = {
+        getAddress: async () => account.address as Awaited<ReturnType<Signer['getAddress']>>,
+        signTypedData: async (payload) =>
+          (await wc.signTypedData({
+            account,
+            domain: payload.domain as Parameters<typeof wc.signTypedData>[0]['domain'],
+            types: payload.types as Parameters<typeof wc.signTypedData>[0]['types'],
+            primaryType: payload.primaryType,
+            message: payload.message as Parameters<typeof wc.signTypedData>[0]['message'],
+          })) as EvmSig,
+        signMessage: async (message) =>
+          (await wc.signMessage({
+            account,
+            message: { raw: message },
+          })) as EvmSig,
+        sendTransaction: async () => {
+          throw new Error('On-chain transactions not supported in CLOB adapter');
+        },
+      };
+
+      type Creds = NonNullable<SecureClientOptions['credentials']>;
+      const client =
         apiKey && apiSecret && apiPassphrase
-          ? { key: apiKey, secret: apiSecret, passphrase: apiPassphrase }
-          : null;
+          ? await createSecureClient({
+              signer: polySigner,
+              wallet: funder ?? undefined,
+              credentials: {
+                key: apiKey as Creds['key'],
+                secret: apiSecret as Creds['secret'],
+                passphrase: apiPassphrase as Creds['passphrase'],
+              },
+            })
+          : await createSecureClient({
+              signer: polySigner,
+              wallet: funder ?? undefined,
+            });
 
-      if (!creds) {
-        const l1Client = new ClobClient({
-          host: CLOB_HOST,
-          chain: Chain.POLYGON,
-          signer,
-        });
-        const derived = await l1Client.createOrDeriveApiKey();
-        if (!derived?.key || !derived?.secret || !derived?.passphrase) {
-          throw new Error('Could not derive Polymarket L2 API credentials');
-        }
-        creds = derived;
+      this.client = client;
+      this.status.authenticated = true;
+      if (typeof client.account?.walletType === 'number') {
+        this.status.signatureType = client.account.walletType;
       }
 
-      const funderDiffersFromSigner =
-        Boolean(funder) && funder!.toLowerCase() !== account.address.toLowerCase();
-
-      // Step 2: Check real on-chain Polygon USDC.e balance for funder (and signer if different)
       const targetWallet = funder ?? account.address;
-      const [onChainFunder, onChainSigner] = await Promise.all([
-        fetchOnChainPolygonUsdce(targetWallet),
-        funderDiffersFromSigner
-          ? fetchOnChainPolygonUsdce(account.address)
-          : Promise.resolve({ balanceUsd: null, isContract: false }),
-      ]);
+      const onChainFunder = await fetchOnChainPolygonUsdce(targetWallet);
 
-      // Probe configured signatureType first; if funder is a distinct proxy returning $0, probe 1 & 2
-      const candidateSigTypes: number[] = [signatureType];
-      if (funderDiffersFromSigner) {
-        if (!candidateSigTypes.includes(1)) candidateSigTypes.push(1);
-        if (!candidateSigTypes.includes(2)) candidateSigTypes.push(2);
-      }
+      this.status.usdcBalance = onChainFunder.balanceUsd ?? 0;
+      this.status.usdcAllowance = this.status.usdcAllowance ?? 0;
 
-      let bestClient: ClobClient | null = null;
-      let bestSigType = signatureType;
-      let bestBalance = 0;
-      let bestAllowance = 0;
-      let lastBalErr: string | null = null;
-
-      for (const sigCandidate of candidateSigTypes) {
-        const clientCandidate = new ClobClient({
-          host: CLOB_HOST,
-          chain: Chain.POLYGON,
-          signer,
-          creds,
-          signatureType: toSignatureTypeV2(sigCandidate),
-          funderAddress: sigCandidate === 0 ? undefined : (funder || undefined),
-        });
-        if (!bestClient) {
-          bestClient = clientCandidate;
-          bestSigType = sigCandidate;
-        }
-        try {
-          const bal = (await clientCandidate.getBalanceAllowance({
-            asset_type: AssetType.COLLATERAL,
-          })) as { balance?: string; allowance?: string; allowances?: Record<string, string> };
-          const parsed = parseAllowanceResponse(bal);
-          if (
-            parsed.balanceUsd > bestBalance ||
-            (parsed.balanceUsd === bestBalance && parsed.allowanceUsd > bestAllowance)
-          ) {
-            bestClient = clientCandidate;
-            bestSigType = sigCandidate;
-            bestBalance = parsed.balanceUsd;
-            bestAllowance = parsed.allowanceUsd;
-          }
-          if (bestBalance > 0 || !funderDiffersFromSigner) break;
-        } catch (balErr) {
-          lastBalErr = balErr instanceof Error ? balErr.message : 'Balance query failed';
-        }
-      }
-
-      if (
-        bestBalance === 0 &&
-        funderDiffersFromSigner &&
-        signatureType === 0 &&
-        onChainFunder.isContract
-      ) {
-        bestSigType = 1;
-        bestClient = new ClobClient({
-          host: CLOB_HOST,
-          chain: Chain.POLYGON,
-          signer,
-          creds,
-          signatureType: SignatureTypeV2.POLY_PROXY,
-          funderAddress: funder || undefined,
-        });
-      }
-
-      this.client = bestClient;
-      this.status.signatureType = bestSigType;
-      this.status.authenticated = Boolean(bestClient);
-
-      // Sync active CLOB V2 order version from server immediately so first order signs cleanly
-      if (this.client) {
-        try {
-          await this.client.getVersion();
-        } catch {
-          // SDK automatically recovers version on first order if needed
-        }
-      }
-
-      const onChainUsd = Math.max(
-        onChainFunder.balanceUsd ?? 0,
-        !funder ? (onChainSigner.balanceUsd ?? 0) : 0,
-      );
-      this.status.usdcBalance = bestBalance > 0 ? bestBalance : onChainUsd;
-      this.status.usdcAllowance = bestAllowance;
-
-      if (lastBalErr && this.status.usdcBalance === 0) {
-        this.status.lastError = `Authenticated, but balance check returned: ${lastBalErr}`;
-      }
-
-      // Step 3: Query currently open Polymarket CLOB orders
-      if (this.client) {
-        try {
-          const openOrders = await this.client.getOpenOrders();
-          this.status.openClobOrders = Array.isArray(openOrders) ? openOrders.length : 0;
-        } catch {
-          // non-fatal
-        }
+      try {
+        const openPage = await client.listOpenOrders().firstPage();
+        this.status.openClobOrders = Array.isArray(openPage?.items) ? openPage.items.length : 0;
+      } catch {
+        // non-fatal
       }
 
       if (liveFlag && this.status.geoBlocked !== true) {
@@ -341,15 +271,19 @@ export class PolymarketClobAdapter {
   }
 
   /**
-   * Submits a real signed CLOB V2 order ONLY when authenticated, liveTradingEnabled=true,
+   * Submits a real signed CLOB order ONLY when authenticated, liveTradingEnabled=true,
    * not geoblocked, and tokenId is a genuine numeric Polymarket CLOB token ID.
+   * Verifies fill status and cancels resting unfilled GTC entry orders after cancelAfterMs.
    */
   public async submitLiveOrder(params: {
     tokenId: string;
     side: 'BUY' | 'SELL';
     price: number;
     sizeUsd: number;
+    shares?: number;
     postOnly?: boolean;
+    urgentClose?: boolean;
+    cancelAfterMs?: number;
   }): Promise<{ ok: boolean; orderId?: string; shares?: number; price?: number; reason?: string }> {
     if (!this.client || !this.status.authenticated || this.status.executionMode !== 'live') {
       return { ok: false, reason: 'Live CLOB execution not armed' };
@@ -358,10 +292,26 @@ export class PolymarketClobAdapter {
       return { ok: false, reason: 'Contract uses synthetic window token ID — skipped in live mode' };
     }
     try {
-      const clampedPrice = Math.min(0.99, Math.max(0.01, Math.round(params.price * 100) / 100));
+      const basePrice = Math.min(0.99, Math.max(0.01, Math.round(params.price * 100) / 100));
+      // For urgent stop-loss / barrier closes, step 1 tick below bid to cross the spread and fill immediately
+      const clampedPrice =
+        params.side === 'SELL' && params.urgentClose
+          ? Math.max(0.01, Math.round((basePrice - 0.01) * 100) / 100)
+          : basePrice;
+
       // Polymarket CLOB enforces a minimum order size of 5 shares on most binary markets
-      const rawShares = params.sizeUsd / clampedPrice;
-      const shares = Math.max(5, Math.floor(rawShares * 100) / 100);
+      const rawShares =
+        typeof params.shares === 'number' && params.shares > 0
+          ? params.shares
+          : params.sizeUsd / clampedPrice;
+      const roundedShares = Math.floor(rawShares * 100) / 100;
+      if (params.side === 'SELL' && roundedShares < 5) {
+        return {
+          ok: false,
+          reason: `Position size (${roundedShares} shares) is below Polymarket 5-share minimum`,
+        };
+      }
+      const shares = params.side === 'BUY' ? Math.max(5, roundedShares) : roundedShares;
       const effectiveCost = shares * clampedPrice;
       if (
         params.side === 'BUY' &&
@@ -374,48 +324,66 @@ export class PolymarketClobAdapter {
         };
       }
 
-      // CLOB V2 signature: createAndPostOrder(userOrder, options, orderType, postOnly, deferExec)
-      const response = (await this.client.createAndPostOrder(
-        {
-          tokenID: params.tokenId,
-          price: clampedPrice,
-          side: params.side === 'BUY' ? Side.BUY : Side.SELL,
-          size: shares,
-        },
-        undefined,
-        OrderType.GTC,
-        Boolean(params.postOnly),
-        false,
-      )) as unknown as {
-        orderID?: string;
-        id?: string;
-        errorMsg?: string;
-        error?: string;
-        success?: boolean;
-        status?: string | number;
-      };
+      const response = await this.client.placeLimitOrder({
+        assetId: params.tokenId,
+        price: clampedPrice,
+        side: params.side === 'BUY' ? OrderSide.BUY : OrderSide.SELL,
+        size: shares,
+        postOnly: Boolean(params.postOnly),
+      });
 
-      const errMsg = response?.errorMsg || response?.error;
-      if (errMsg || response?.success === false) {
+      if (!response?.ok) {
+        const rej = response as { error?: string; errorMsg?: string; message?: string };
         return {
           ok: false,
-          reason: errMsg || `Polymarket CLOB rejected order (status ${response?.status ?? 'unknown'})`,
+          reason: rej?.error || rej?.errorMsg || rej?.message || 'Polymarket CLOB rejected order',
         };
       }
-      const orderId = response?.orderID || response?.id;
+
+      const orderId = response.orderId;
       if (!orderId) {
-        return { ok: false, reason: 'Polymarket CLOB returned no orderID' };
+        return { ok: false, reason: 'Polymarket CLOB returned no orderId' };
       }
+
+      // Verify actual fill on Polymarket CLOB instead of assuming a resting GTC order filled
+      const statusStr = String(response.status ?? '').toLowerCase();
+      let filledShares = shares;
+      if (statusStr !== 'matched') {
+        const waitMs = params.side === 'BUY' ? Math.min(2000, Math.max(400, params.cancelAfterMs ?? 900)) : 600;
+        await new Promise((r) => setTimeout(r, waitMs));
+        try {
+          const orderInfo = await this.client.fetchOrder({ orderId });
+          const matched = Number(orderInfo?.sizeMatched ?? 0);
+          const orderState = String(orderInfo?.status ?? '').toLowerCase();
+          if (matched > 0) {
+            filledShares = Math.round(matched * 100) / 100;
+            if (orderState === 'live' && matched < shares) {
+              await this.client.cancelOrder({ orderId }).catch(() => {});
+            }
+          } else if (params.side === 'BUY') {
+            await this.client.cancelOrder({ orderId }).catch(() => {});
+            return {
+              ok: false,
+              reason: `GTC BUY order #${orderId.slice(0, 8)} did not fill within ${waitMs}ms (cancelled)`,
+            };
+          }
+        } catch {
+          // If fetchOrder fails, keep conservative check
+        }
+      } else if (params.side === 'BUY' && response?.takingAmount) {
+        const taken = Number(response.takingAmount);
+        if (Number.isFinite(taken) && taken > 0) {
+          filledShares = Math.round(taken * 100) / 100;
+        }
+      }
+
       if (params.side === 'BUY') {
         this.status.openClobOrders += 1;
       }
-      return { ok: true, orderId, shares, price: clampedPrice };
+      return { ok: true, orderId, shares: filledShares, price: clampedPrice };
     } catch (err: unknown) {
-      const anyErr = err as { response?: { data?: { error?: string; errorMsg?: string } }; message?: string };
-      const apiReason =
-        anyErr?.response?.data?.error ||
-        anyErr?.response?.data?.errorMsg ||
-        (err instanceof Error ? err.message : 'CLOB order submission error');
+      const anyErr = err as { cause?: { message?: string }; message?: string };
+      const apiReason = anyErr?.cause?.message || (err instanceof Error ? err.message : 'CLOB order submission error');
       return {
         ok: false,
         reason: String(apiReason),

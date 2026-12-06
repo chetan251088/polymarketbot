@@ -297,6 +297,8 @@ export class PolyPulseEngine {
         side: 'SELL',
         price: exitPrice,
         sizeUsd: exec.shares * exitPrice,
+        shares: exec.shares,
+        urgentClose: true,
       })
       .then((res) => {
         const trace = this.traces.find((t) => t.id === exec.traceId);
@@ -305,6 +307,13 @@ export class PolyPulseEngine {
             ? ` [CLOB LIVE SELL #${res.orderId ?? 'ok'}]`
             : ` [CLOB SELL failed: ${res.reason ?? 'unknown'}]`;
           trace.exitSummary = `${trace.exitSummary}${note}`;
+        }
+        if (!res.ok) {
+          this.callbacks.onAlert?.(
+            'exit',
+            `[LIVE CLOB SELL FAILED] ${exec.side} · ${exec.controllerName}\nMarket: ${exec.marketQuestion}\nReason: ${res.reason ?? 'unknown'}`,
+            { executorId: exec.id },
+          );
         }
         setTimeout(() => {
           void this.syncClobState();
@@ -391,11 +400,13 @@ export class PolyPulseEngine {
       apex: this.latestApex,
       perpMarkets,
       activePolymarketExecutors: this.activeExecutors,
-      onAlert: (kind, msg) =>
+      onAlert: (kind, msg) => {
+        if (this.clobAdapter.getStatus().liveTradingEnabled) return;
         this.callbacks.onAlert?.(
           kind,
           msg.startsWith('[') ? msg : `[PAPER PERP] ${msg}`,
-        ),
+        );
+      },
       onPositionOpened: (pos) => {
         this.learning.captureEntrySnapshot(pos.id, {
           btc,
@@ -998,7 +1009,49 @@ export class PolyPulseEngine {
     actionOverride?: DecisionTrace['action'],
     rawEdgeOverride?: number,
   ): void {
-    const isLiveClob = this.clobAdapter.getStatus().executionMode === 'live';
+    const clobStatus = this.clobAdapter.getStatus();
+    if (clobStatus.liveTradingEnabled && clobStatus.executionMode !== 'live') {
+      const blockKey = `live-not-ready:${market.id}`;
+      if (now - (this.lastBlockedTraceByKey.get(blockKey) ?? 0) > 15_000) {
+        this.lastBlockedTraceByKey.set(blockKey, now);
+        this.pushTrace({
+          id: `tr-live-wait-${now}`,
+          timestamp: now,
+          controllerId: fill.controllerId,
+          controllerName: fill.controllerName,
+          marketId: market.id,
+          marketQuestion: market.question,
+          action: fill.side === 'YES' ? 'BUY_YES' : fill.side === 'NO' ? 'BUY_NO' : 'ARB_PAIR',
+          outcome: 'BLOCKED',
+          summary: `Blocked — Live trading enabled but CLOB not ready: ${clobStatus.lastError ?? 'initializing'}`,
+          inputs: {
+            btcSpot: btc.medianPrice,
+            priceToBeat: market.priceToBeat,
+            distanceUsd: market.priceToBeat > 0 ? btc.medianPrice - market.priceToBeat : 0,
+            velocityPerSec: btc.velocityPerSec,
+            modelProb: fill.modelProb,
+            marketImpliedProb: fill.fillPrice,
+            rawEdgePct: rawEdgeOverride ?? fill.netEdgePct + 0.0025,
+            netEdgePct: fill.netEdgePct,
+            ofiScore: market.ofiScore,
+            spreadBps: market.spreadBps,
+            toxicityScore: market.toxicityScore,
+            feedSpreadBps: btc.feedSpreadBps,
+          },
+          sizing: { kellyFraction: 0.15, requestedUsd: fill.sizeUsd, approvedUsd: 0 },
+          gates: [
+            {
+              gateName: 'Live CLOB Readiness',
+              passed: false,
+              detail: clobStatus.lastError ?? 'CLOB executionMode is not live',
+            },
+          ],
+        });
+      }
+      return;
+    }
+
+    const isLiveClob = clobStatus.executionMode === 'live';
 
     if (isLiveClob) {
       if (fill.side === 'ARB_BOTH') {
@@ -1048,12 +1101,22 @@ export class PolyPulseEngine {
 
       if (this.pendingLiveMarketIds.has(market.id)) return;
 
-      // Cap live order notional realistically to available real USDC.e (min 5 shares on Polymarket)
-      const minOrderUsd = Math.ceil(5 * Math.max(0.05, fill.fillPrice) * 100) / 100;
-      const maxWalletSliceUsd = Math.floor(this.engine.availableCashUsd * 0.25 * 100) / 100;
-      const liveSizeUsd = Math.round(Math.max(minOrderUsd, Math.min(fill.sizeUsd, maxWalletSliceUsd)) * 100) / 100;
+      // Guard against extreme-odds lottery entries (< 15c or > 85c) and stacking on one market
+      if (fill.fillPrice < 0.15 || fill.fillPrice > 0.85) {
+        return;
+      }
+      const openOnMarket = this.activeExecutors.filter((e) => e.marketId === market.id).length;
+      if (openOnMarket >= 2) {
+        return;
+      }
 
-      if (this.engine.availableCashUsd < minOrderUsd) {
+      // Cap BTC Up/Down live order notional to $5 (min 5 shares on Polymarket)
+      const isBtcUpDown = market.id === 'pm-btc-5m-updown' || market.id === 'pm-btc-15m-updown';
+      const minOrderUsd = Math.ceil(5 * Math.max(0.15, fill.fillPrice) * 100) / 100;
+      const maxWalletSliceUsd = Math.floor(this.engine.availableCashUsd * 0.12 * 100) / 100;
+      const maxTradeUsd = isBtcUpDown ? 5 : maxWalletSliceUsd;
+      const effectiveCapUsd = Math.min(maxWalletSliceUsd, maxTradeUsd);
+      if (this.engine.availableCashUsd < minOrderUsd || effectiveCapUsd < minOrderUsd) {
         const blockKey = `live-cash:${market.id}`;
         if (now - (this.lastBlockedTraceByKey.get(blockKey) ?? 0) > 15_000) {
           this.lastBlockedTraceByKey.set(blockKey, now);
@@ -1066,7 +1129,7 @@ export class PolyPulseEngine {
             marketQuestion: market.question,
             action: fill.side === 'YES' ? 'BUY_YES' : 'BUY_NO',
             outcome: 'BLOCKED',
-            summary: `Blocked — Insufficient live USDC.e ($${this.engine.availableCashUsd.toFixed(2)} free; min 5-share order needs $${minOrderUsd.toFixed(2)}).`,
+            summary: `Blocked — Insufficient live USDC.e ($${this.engine.availableCashUsd.toFixed(2)} free; min 5-share order needs $${minOrderUsd.toFixed(2)}, 12% cap $${maxWalletSliceUsd.toFixed(2)}).`,
             inputs: {
               btcSpot: btc.medianPrice,
               priceToBeat: market.priceToBeat,
@@ -1086,13 +1149,16 @@ export class PolyPulseEngine {
               {
                 gateName: 'Live USDC.e Balance Check',
                 passed: false,
-                detail: `$${this.engine.availableCashUsd.toFixed(2)} free < $${minOrderUsd.toFixed(2)} min order`,
+                detail: `$${this.engine.availableCashUsd.toFixed(2)} free (12% cap $${maxWalletSliceUsd.toFixed(2)}) < $${minOrderUsd.toFixed(2)} min order`,
               },
             ],
           });
         }
         return;
       }
+      const liveSizeUsd = isBtcUpDown
+        ? Math.min(5, Math.max(minOrderUsd, Math.round(effectiveCapUsd * 100) / 100))
+        : Math.round(Math.max(minOrderUsd, Math.min(fill.sizeUsd, effectiveCapUsd)) * 100) / 100;
 
       this.pendingLiveMarketIds.add(market.id);
       void this.clobAdapter
@@ -1102,6 +1168,7 @@ export class PolyPulseEngine {
           price: fill.fillPrice,
           sizeUsd: liveSizeUsd,
           postOnly: fill.orderType === 'MAKER_POST_ONLY',
+          cancelAfterMs: this.router.getConfig().postOnlyCancelMs,
         })
         .then((res) => {
           this.pendingLiveMarketIds.delete(market.id);

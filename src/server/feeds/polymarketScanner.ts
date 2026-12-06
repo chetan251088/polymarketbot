@@ -537,8 +537,20 @@ export class PolymarketScanner {
         } catch {
           continue;
         }
+        const qLower = row.question.toLowerCase();
+        const isCryptoMarket =
+          qLower.includes('bitcoin') ||
+          qLower.includes('btc') ||
+          qLower.includes('ethereum') ||
+          qLower.includes('eth') ||
+          qLower.includes('solana') ||
+          qLower.includes('sol') ||
+          qLower.includes('xrp') ||
+          qLower.includes('crypto');
+        if (!isCryptoMarket) continue;
+
         const yesProb = prices[0];
-        if (!Number.isFinite(yesProb) || yesProb <= 0.05 || yesProb >= 0.95) continue;
+        if (!Number.isFinite(yesProb) || yesProb < 0.15 || yesProb > 0.85) continue;
 
         const id = `gamma-${row.id}`;
         const existing = this.markets.get(id);
@@ -546,11 +558,7 @@ export class PolymarketScanner {
         const bestAsk = row.bestAsk && row.bestAsk > 0 ? row.bestAsk : clamp(yesProb + 0.006, 0.03, 0.98);
         if (!sampleTokenId && tokens[0]) sampleTokenId = tokens[0];
 
-        const qLower = row.question.toLowerCase();
-        const category: PolymarketContract['category'] =
-          qLower.includes('bitcoin') || qLower.includes('btc') || qLower.includes('eth') || qLower.includes('crypto')
-            ? 'Crypto Event'
-            : 'Macro Event';
+        const category: PolymarketContract['category'] = 'Crypto Event';
 
         this.markets.set(id, {
           id,

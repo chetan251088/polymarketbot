@@ -439,6 +439,7 @@ export function evaluateStrategyControllers(params: {
     // 2. Hummingbot PMM Dynamic + Avellaneda-Stoikov Spread Market Maker
     if (strat.id === 'clob_market_maker') {
       for (const m of markets) {
+        if (m.category === 'Macro Event') continue;
         if (m.secondsRemaining < 45) continue;
         const spreadDollars = m.yesAsk - m.yesBid;
         const dynamicSpreadFloor = Math.max(0.008, ind.natrPct * 0.08);
@@ -449,6 +450,7 @@ export function evaluateStrategyControllers(params: {
           const quotePrice = leanYes
             ? Math.min(m.yesAsk - 0.002, m.yesBid + 0.0025 + reservationSkew)
             : Math.min(m.noAsk - 0.002, m.noBid + 0.0025 + reservationSkew);
+          if (quotePrice < 0.15 || quotePrice > 0.85) continue;
           const fairSide = leanYes ? m.modelUpProb : 1 - m.modelUpProb;
           const rawEdge = spreadDollars * 0.6 + Math.max(0, fairSide - quotePrice);
           const netEdge = rawEdge - 0.001;
@@ -471,6 +473,7 @@ export function evaluateStrategyControllers(params: {
     // 3. XEMM & Yes/No Parity Arbitrage
     if (strat.id === 'yes_no_parity_arb') {
       for (const m of markets) {
+        if (m.category === 'Macro Event') continue;
         if (m.paritySumAsk < 0.997) {
           const rawEdge = 1 - m.paritySumAsk;
           const netEdge = rawEdge - MODELED_FEE_PCT * 0.6;
@@ -514,10 +517,12 @@ export function evaluateStrategyControllers(params: {
     // 4. Order Book Imbalance (OFI) & Microstructure Momentum
     if (strat.id === 'ofi_microstructure') {
       for (const m of markets) {
+        if (m.category === 'Macro Event') continue;
         if (m.secondsRemaining < 25) continue;
         if (Math.abs(m.ofiScore) >= 0.34) {
           const buyYes = m.ofiScore > 0;
           const entry = buyYes ? m.yesAsk : m.noAsk;
+          if (entry < 0.15 || entry > 0.85) continue;
           const modelSideProb = Math.min(
             0.96,
             (buyYes ? m.yesMid : m.noMid) + Math.abs(m.ofiScore) * 0.048,
