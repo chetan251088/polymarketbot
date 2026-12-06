@@ -69,6 +69,9 @@ export class PolymarketScanner {
 
   private pollTimer: NodeJS.Timeout | null = null;
   private lastCatalystVelocityTs = 0;
+  private lastSynced5mBucket = 0;
+  private lastSynced15mBucket = 0;
+  private btcRolloverSyncInFlight = false;
   public readonly clobWs = new PolymarketClobWsFeed();
 
   constructor() {
@@ -241,53 +244,88 @@ export class PolymarketScanner {
       const fairUp = clamp(normalCdf(zScore), 0.04, 0.96);
       m.modelUpProb = fairUp;
 
-      // Polymarket CLOB odds lag spot velocity briefly (creates real latency scalp edge)
-      const prevYesMid = Number.isFinite(m.yesMid) ? m.yesMid : fairUp;
-      const prevOfi = Number.isFinite(m.ofiScore) ? m.ofiScore : 0;
-      const prevTox = Number.isFinite(m.toxicityScore) ? m.toxicityScore : 0.14;
+      const nowSec = Math.floor(now / 1000);
+      const bucket5m = Math.floor(nowSec / 300) * 300;
+      const bucket15m = Math.floor(nowSec / 900) * 900;
+      if (
+        !this.btcRolloverSyncInFlight &&
+        ((is5m && bucket5m !== this.lastSynced5mBucket) ||
+          (!is5m && bucket15m !== this.lastSynced15mBucket))
+      ) {
+        this.btcRolloverSyncInFlight = true;
+        void this.syncLiveBtcWindowTokens().finally(() => {
+          this.btcRolloverSyncInFlight = false;
+        });
+      }
 
-      const lagAlpha = is5m ? 0.24 : 0.16;
-      const microNoise = (Math.random() - 0.5) * 0.004;
-      const nextYesMid = clamp(prevYesMid + (fairUp - prevYesMid) * lagAlpha + microNoise, 0.04, 0.96);
+      // If live Polymarket CLOB L2 WebSocket has real quotes for this window's token, use REAL book prices!
+      const liveWsBook = /^\d{10,}$/.test(m.yesTokenId) ? this.clobWs.getLiveBook(m.yesTokenId) : null;
+      if (liveWsBook) {
+        m.yesBid = liveWsBook.bestBid;
+        m.yesAsk = liveWsBook.bestAsk;
+        m.yesMid = Math.round(liveWsBook.microPrice * 1000) / 1000;
+        m.noBid = Math.round(clamp(1 - liveWsBook.bestAsk, 0.01, 0.99) * 1000) / 1000;
+        m.noAsk = Math.round(clamp(1 - liveWsBook.bestBid, 0.01, 0.99) * 1000) / 1000;
+        m.noMid = Math.round((1 - m.yesMid) * 1000) / 1000;
+        m.paritySumAsk = Math.round((m.yesAsk + m.noAsk) * 10000) / 10000;
+        m.spreadBps = Math.round(((m.yesAsk - m.yesBid) / Math.max(0.05, m.yesMid)) * 10_000);
+        m.ofiScore = liveWsBook.ofiScore;
+        m.toxicityScore = Math.round(
+          clamp(
+            Math.abs(liveWsBook.ofiScore) * 0.45 +
+              Math.min(0.45, Math.abs(safeVelocity) / 45) +
+              (btc.feedSpreadBps > 10 ? 0.25 : 0),
+            0.04,
+            0.96,
+          ) * 1000,
+        ) / 1000;
+        m.bids = liveWsBook.bids;
+        m.asks = liveWsBook.asks;
+      } else {
+        // Fallback modeled lag before live CLOB L2 WS book arrives
+        const prevYesMid = Number.isFinite(m.yesMid) ? m.yesMid : fairUp;
+        const prevOfi = Number.isFinite(m.ofiScore) ? m.ofiScore : 0;
+        const prevTox = Number.isFinite(m.toxicityScore) ? m.toxicityScore : 0.14;
 
-      // Dynamic spread widens slightly under high velocity/toxicity
-      const halfSpread = clamp(
-        0.0045 + Math.abs(safeVelocity) * 0.00018 + (btc.feedSpreadBps > 8 ? 0.004 : 0),
-        0.003,
-        0.022,
-      );
+        const lagAlpha = is5m ? 0.24 : 0.16;
+        const microNoise = (Math.random() - 0.5) * 0.004;
+        const nextYesMid = clamp(prevYesMid + (fairUp - prevYesMid) * lagAlpha + microNoise, 0.04, 0.96);
 
-      // Occasional fleeting YES+NO parity inefficiency (< 0.992) on sudden sweeps
-      const parityDip = Math.random() < 0.045 ? 0.016 + Math.random() * 0.01 : 0;
-      m.yesBid = Math.round(clamp(nextYesMid - halfSpread, 0.02, 0.97) * 1000) / 1000;
-      m.yesAsk = Math.round(clamp(nextYesMid + halfSpread - parityDip * 0.5, 0.03, 0.98) * 1000) / 1000;
-      m.noBid = Math.round(clamp(1 - nextYesMid - halfSpread, 0.02, 0.97) * 1000) / 1000;
-      m.noAsk = Math.round(clamp(1 - nextYesMid + halfSpread - parityDip * 0.5, 0.03, 0.98) * 1000) / 1000;
-      m.yesMid = Math.round(((m.yesBid + m.yesAsk) / 2) * 1000) / 1000;
-      m.noMid = Math.round(((m.noBid + m.noAsk) / 2) * 1000) / 1000;
-      m.paritySumAsk = Math.round((m.yesAsk + m.noAsk) * 10000) / 10000;
-      m.spreadBps = Math.round(((m.yesAsk - m.yesBid) / Math.max(0.05, m.yesMid)) * 10_000);
+        const halfSpread = clamp(
+          0.0045 + Math.abs(safeVelocity) * 0.00018 + (btc.feedSpreadBps > 8 ? 0.004 : 0),
+          0.003,
+          0.022,
+        );
 
-      // Order Flow Imbalance (OFI) from spot velocity + book skew
-      const targetOfi = clamp(
-        safeVelocity / 18 + (fairUp - m.yesMid) * 6 + (Math.random() - 0.5) * 0.16,
-        -0.96,
-        0.96,
-      );
-      m.ofiScore = Math.round(clamp(prevOfi * 0.65 + targetOfi * 0.35, -0.96, 0.96) * 1000) / 1000;
+        const parityDip = Math.random() < 0.045 ? 0.016 + Math.random() * 0.01 : 0;
+        m.yesBid = Math.round(clamp(nextYesMid - halfSpread, 0.02, 0.97) * 1000) / 1000;
+        m.yesAsk = Math.round(clamp(nextYesMid + halfSpread - parityDip * 0.5, 0.03, 0.98) * 1000) / 1000;
+        m.noBid = Math.round(clamp(1 - nextYesMid - halfSpread, 0.02, 0.97) * 1000) / 1000;
+        m.noAsk = Math.round(clamp(1 - nextYesMid + halfSpread - parityDip * 0.5, 0.03, 0.98) * 1000) / 1000;
+        m.yesMid = Math.round(((m.yesBid + m.yesAsk) / 2) * 1000) / 1000;
+        m.noMid = Math.round(((m.noBid + m.noAsk) / 2) * 1000) / 1000;
+        m.paritySumAsk = Math.round((m.yesAsk + m.noAsk) * 10000) / 10000;
+        m.spreadBps = Math.round(((m.yesAsk - m.yesBid) / Math.max(0.05, m.yesMid)) * 10_000);
 
-      // VPIN-Lite Toxicity Score (adverse selection risk)
-      const rawToxicity = clamp(
-        Math.abs(m.ofiScore) * 0.45 +
-          Math.min(0.45, Math.abs(safeVelocity) / 45) +
-          (btc.feedSpreadBps > 10 ? 0.25 : 0),
-        0.04,
-        0.96,
-      );
-      m.toxicityScore = Math.round(clamp(prevTox * 0.7 + rawToxicity * 0.3, 0.04, 0.96) * 1000) / 1000;
+        const targetOfi = clamp(
+          safeVelocity / 18 + (fairUp - m.yesMid) * 6 + (Math.random() - 0.5) * 0.16,
+          -0.96,
+          0.96,
+        );
+        m.ofiScore = Math.round(clamp(prevOfi * 0.65 + targetOfi * 0.35, -0.96, 0.96) * 1000) / 1000;
 
-      m.bids = this.buildOrderBook(m.yesBid, 'bid', is5m ? 1400 : 1900, m.ofiScore);
-      m.asks = this.buildOrderBook(m.yesAsk, 'ask', is5m ? 1400 : 1900, m.ofiScore);
+        const rawToxicity = clamp(
+          Math.abs(m.ofiScore) * 0.45 +
+            Math.min(0.45, Math.abs(safeVelocity) / 45) +
+            (btc.feedSpreadBps > 10 ? 0.25 : 0),
+          0.04,
+          0.96,
+        );
+        m.toxicityScore = Math.round(clamp(prevTox * 0.7 + rawToxicity * 0.3, 0.04, 0.96) * 1000) / 1000;
+
+        m.bids = this.buildOrderBook(m.yesBid, 'bid', is5m ? 1400 : 1900, m.ofiScore);
+        m.asks = this.buildOrderBook(m.yesAsk, 'ask', is5m ? 1400 : 1900, m.ofiScore);
+      }
 
       // Append chart history point (max 140 points ~ 1-2 min high-res window)
       const lastPt = m.history[m.history.length - 1];
@@ -369,8 +407,103 @@ export class PolymarketScanner {
     if (this.catalysts.length > 25) this.catalysts.pop();
   }
 
+  /**
+   * Resolves the active Polymarket BTC 5m (`btc-updown-5m-<epoch>`) and BTC 15m
+   * (`btc-updown-15m-<epoch>`) markets from Gamma API so real numeric CLOB token IDs
+   * and live CLOB L2 WebSocket books power live order execution.
+   */
+  private async syncLiveBtcWindowTokens(): Promise<void> {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const bucket5m = Math.floor(nowSec / 300) * 300;
+    const bucket15m = Math.floor(nowSec / 900) * 900;
+
+    const specs: Array<{ id: string; slug: string; bucket: number; is5m: boolean }> = [
+      { id: 'pm-btc-5m-updown', slug: `btc-updown-5m-${bucket5m}`, bucket: bucket5m, is5m: true },
+      { id: 'pm-btc-15m-updown', slug: `btc-updown-15m-${bucket15m}`, bucket: bucket15m, is5m: false },
+    ];
+
+    let changed = false;
+    await Promise.all(
+      specs.map(async (spec) => {
+        try {
+          const res = await fetch(
+            `https://gamma-api.polymarket.com/events?slug=${encodeURIComponent(spec.slug)}`,
+            { signal: AbortSignal.timeout(4000) },
+          );
+          if (!res.ok) return;
+          const events = (await res.json()) as Array<{
+            title?: string;
+            markets?: GammaRawMarket[];
+          }>;
+          const ev = events?.[0];
+          const gm = ev?.markets?.[0];
+          if (!gm?.clobTokenIds) return;
+          const tokens = JSON.parse(gm.clobTokenIds) as string[];
+          if (!Array.isArray(tokens) || tokens.length < 2) return;
+          if (!/^\d{10,}$/.test(tokens[0]) || !/^\d{10,}$/.test(tokens[1])) return;
+
+          const contract = this.markets.get(spec.id);
+          if (!contract) return;
+
+          const tokenChanged = contract.yesTokenId !== tokens[0];
+          contract.slug = spec.slug;
+          contract.question = ev.title || gm.question || contract.question;
+          contract.yesTokenId = tokens[0];
+          contract.noTokenId = tokens[1];
+          contract.isLivePolymarket = true;
+          if (typeof gm.liquidityNum === 'number' && gm.liquidityNum > 0) {
+            contract.liquidityUsd = Math.round(gm.liquidityNum);
+          }
+          if (typeof gm.volume24hr === 'number' && gm.volume24hr > 0) {
+            contract.volume24hUsd = Math.round(gm.volume24hr);
+          }
+          if (gm.outcomePrices) {
+            try {
+              const prices = (JSON.parse(gm.outcomePrices) as string[]).map(Number);
+              if (Number.isFinite(prices[0]) && prices[0] > 0.01 && prices[0] < 0.99) {
+                const yesMid = Math.round(prices[0] * 1000) / 1000;
+                const bid =
+                  typeof gm.bestBid === 'number' && gm.bestBid > 0
+                    ? gm.bestBid
+                    : clamp(yesMid - 0.005, 0.01, 0.98);
+                const ask =
+                  typeof gm.bestAsk === 'number' && gm.bestAsk > 0
+                    ? gm.bestAsk
+                    : clamp(yesMid + 0.005, 0.02, 0.99);
+                contract.yesMid = yesMid;
+                contract.yesBid = Math.round(bid * 1000) / 1000;
+                contract.yesAsk = Math.round(ask * 1000) / 1000;
+                contract.noBid = Math.round(clamp(1 - ask, 0.01, 0.98) * 1000) / 1000;
+                contract.noAsk = Math.round(clamp(1 - bid, 0.02, 0.99) * 1000) / 1000;
+                contract.noMid = Math.round((1 - yesMid) * 1000) / 1000;
+              }
+            } catch {
+              // ignore malformed outcomePrices
+            }
+          }
+          if (spec.is5m) this.lastSynced5mBucket = spec.bucket;
+          else this.lastSynced15mBucket = spec.bucket;
+          if (tokenChanged) changed = true;
+        } catch {
+          // keep previous window until next poll
+        }
+      }),
+    );
+
+    if (changed) {
+      const liveTokenIds: string[] = [];
+      for (const m of this.markets.values()) {
+        if (/^\d{10,}$/.test(m.yesTokenId)) liveTokenIds.push(m.yesTokenId);
+      }
+      if (liveTokenIds.length > 0) {
+        this.clobWs.syncAssetIds(liveTokenIds);
+      }
+    }
+  }
+
   private async pollGammaAndClob(): Promise<void> {
     const started = performance.now();
+    await this.syncLiveBtcWindowTokens();
     try {
       const res = await fetch(
         'https://gamma-api.polymarket.com/markets?active=true&closed=false&limit=12&order=volume24hr&ascending=false',

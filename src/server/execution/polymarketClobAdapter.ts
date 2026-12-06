@@ -327,16 +327,27 @@ export class PolymarketClobAdapter {
     side: 'BUY' | 'SELL';
     price: number;
     sizeUsd: number;
-  }): Promise<{ ok: boolean; orderId?: string; reason?: string }> {
+    postOnly?: boolean;
+  }): Promise<{ ok: boolean; orderId?: string; shares?: number; price?: number; reason?: string }> {
     if (!this.client || !this.status.authenticated || this.status.executionMode !== 'live') {
       return { ok: false, reason: 'Live CLOB execution not armed' };
     }
     if (!/^\d{10,}$/.test(params.tokenId)) {
-      return { ok: false, reason: 'Contract uses synthetic window token ID — paper-matched only' };
+      return { ok: false, reason: 'Contract uses synthetic window token ID — skipped in live mode' };
     }
     try {
       const clampedPrice = Math.min(0.99, Math.max(0.01, Math.round(params.price * 100) / 100));
-      const shares = Math.max(1, Math.floor((params.sizeUsd / clampedPrice) * 100) / 100);
+      // Polymarket CLOB enforces a minimum order size of 5 shares on most binary markets
+      const rawShares = params.sizeUsd / clampedPrice;
+      const shares = Math.max(5, Math.floor(rawShares * 100) / 100);
+      const effectiveCost = shares * clampedPrice;
+      if (params.side === 'BUY' && typeof this.status.usdcBalance === 'number' && effectiveCost > this.status.usdcBalance + 0.01) {
+        return {
+          ok: false,
+          reason: `Insufficient USDC.e ($${this.status.usdcBalance.toFixed(2)} available, order needs $${effectiveCost.toFixed(2)})`,
+        };
+      }
+
       const response = (await this.client.createAndPostOrder(
         {
           tokenID: params.tokenId,
@@ -344,18 +355,40 @@ export class PolymarketClobAdapter {
           side: params.side === 'BUY' ? Side.BUY : Side.SELL,
           size: shares,
         },
-        { tickSize: '0.01', negRisk: false },
+        undefined,
         OrderType.GTC,
-      )) as { orderID?: string; errorMsg?: string; success?: boolean };
+        false,
+        Boolean(params.postOnly),
+      )) as {
+        orderID?: string;
+        id?: string;
+        errorMsg?: string;
+        error?: string;
+        success?: boolean;
+        status?: number;
+      };
 
-      if (response?.errorMsg) {
-        return { ok: false, reason: response.errorMsg };
+      const errMsg = response?.errorMsg || response?.error;
+      if (errMsg || response?.success === false) {
+        return { ok: false, reason: errMsg || `Polymarket CLOB rejected order (status ${response?.status ?? 'unknown'})` };
       }
-      return { ok: true, orderId: response?.orderID ?? 'submitted' };
-    } catch (err) {
+      const orderId = response?.orderID || response?.id;
+      if (!orderId) {
+        return { ok: false, reason: 'Polymarket CLOB returned no orderID' };
+      }
+      if (params.side === 'BUY') {
+        this.status.openClobOrders += 1;
+      }
+      return { ok: true, orderId, shares, price: clampedPrice };
+    } catch (err: unknown) {
+      const anyErr = err as { response?: { data?: { error?: string; errorMsg?: string } }; message?: string };
+      const apiReason =
+        anyErr?.response?.data?.error ||
+        anyErr?.response?.data?.errorMsg ||
+        (err instanceof Error ? err.message : 'CLOB order submission error');
       return {
         ok: false,
-        reason: err instanceof Error ? err.message : 'CLOB order submission error',
+        reason: String(apiReason),
       };
     }
   }
