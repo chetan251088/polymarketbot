@@ -1,11 +1,17 @@
-import { AssetType, ClobClient, OrderType, Side } from '@polymarket/clob-client';
+import {
+  AssetType,
+  Chain,
+  ClobClient,
+  OrderType,
+  Side,
+  SignatureTypeV2,
+} from '@polymarket/clob-client-v2';
 import { createPublicClient, createWalletClient, http, parseAbi } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { polygon } from 'viem/chains';
 import type { PolymarketClobStatus } from '../../shared/types.ts';
 
 const CLOB_HOST = 'https://clob.polymarket.com';
-const POLYGON_CHAIN_ID = 137;
 const POLYGON_USDCE_ADDRESS = '0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174' as const;
 const POLYGON_RPCS = [
   'https://polygon-bor-rpc.publicnode.com',
@@ -34,6 +40,12 @@ function normalizeAddress(raw: string): `0x${string}` | null {
   const trimmed = raw.trim();
   if (!/^0x[0-9a-fA-F]{40}$/.test(trimmed)) return null;
   return trimmed as `0x${string}`;
+}
+
+function toSignatureTypeV2(sigType: number): SignatureTypeV2 {
+  if (sigType === 0) return SignatureTypeV2.EOA;
+  if (sigType === 2) return SignatureTypeV2.POLY_GNOSIS_SAFE;
+  return SignatureTypeV2.POLY_PROXY;
 }
 
 /**
@@ -96,7 +108,8 @@ async function fetchOnChainPolygonUsdce(
 }
 
 /**
- * Real Polymarket CLOB L1/L2 Authentication & Order Execution Adapter.
+ * Real Polymarket CLOB V2 L1/L2 Authentication & Order Execution Adapter.
+ * Uses @polymarket/clob-client-v2 + native viem WalletClient signing.
  * Strictly reads credentials from server-side process.env and never leaks
  * private keys, API keys, secrets, or passphrases to clients or logs.
  */
@@ -129,7 +142,7 @@ export class PolymarketClobAdapter {
     const rawFunder = (process.env.POLYMARKET_FUNDER_ADDRESS ?? '').trim();
     const funder = normalizeAddress(rawFunder);
     const sigTypeRaw = Number(process.env.POLYMARKET_SIGNATURE_TYPE ?? '1');
-    let signatureType =
+    const signatureType =
       Number.isInteger(sigTypeRaw) && sigTypeRaw >= 0 && sigTypeRaw <= 2 ? sigTypeRaw : 1;
     const liveFlag = (process.env.POLYMARKET_LIVE_TRADING ?? 'false').trim().toLowerCase() === 'true';
 
@@ -189,7 +202,11 @@ export class PolymarketClobAdapter {
           : null;
 
       if (!creds) {
-        const l1Client = new ClobClient(CLOB_HOST, POLYGON_CHAIN_ID, signer);
+        const l1Client = new ClobClient({
+          host: CLOB_HOST,
+          chain: Chain.POLYGON,
+          signer,
+        });
         const derived = await l1Client.createOrDeriveApiKey();
         if (!derived?.key || !derived?.secret || !derived?.passphrase) {
           throw new Error('Could not derive Polymarket L2 API credentials');
@@ -209,12 +226,11 @@ export class PolymarketClobAdapter {
           : Promise.resolve({ balanceUsd: null, isContract: false }),
       ]);
 
-      // Build ordered list of signature types to probe: start with configured signatureType,
-      // and if funder is a distinct proxy wallet returning $0, probe Gnosis Safe (2) and Poly Proxy (1).
+      // Probe configured signatureType first; if funder is a distinct proxy returning $0, probe 1 & 2
       const candidateSigTypes: number[] = [signatureType];
       if (funderDiffersFromSigner) {
-        if (!candidateSigTypes.includes(2)) candidateSigTypes.push(2);
         if (!candidateSigTypes.includes(1)) candidateSigTypes.push(1);
+        if (!candidateSigTypes.includes(2)) candidateSigTypes.push(2);
       }
 
       let bestClient: ClobClient | null = null;
@@ -224,14 +240,14 @@ export class PolymarketClobAdapter {
       let lastBalErr: string | null = null;
 
       for (const sigCandidate of candidateSigTypes) {
-        const clientCandidate = new ClobClient(
-          CLOB_HOST,
-          POLYGON_CHAIN_ID,
+        const clientCandidate = new ClobClient({
+          host: CLOB_HOST,
+          chain: Chain.POLYGON,
           signer,
           creds,
-          sigCandidate,
-          sigCandidate === 0 ? undefined : (funder || undefined),
-        );
+          signatureType: toSignatureTypeV2(sigCandidate),
+          funderAddress: sigCandidate === 0 ? undefined : (funder || undefined),
+        });
         if (!bestClient) {
           bestClient = clientCandidate;
           bestSigType = sigCandidate;
@@ -250,36 +266,42 @@ export class PolymarketClobAdapter {
             bestBalance = parsed.balanceUsd;
             bestAllowance = parsed.allowanceUsd;
           }
-          // Stop probing early once we have a non-zero balance (or if configured type is already valid)
           if (bestBalance > 0 || !funderDiffersFromSigner) break;
         } catch (balErr) {
           lastBalErr = balErr instanceof Error ? balErr.message : 'Balance query failed';
         }
       }
 
-      // If user configured signatureType=0 with a smart-contract proxy funder, prefer 2 (Gnosis Safe) or 1
       if (
         bestBalance === 0 &&
         funderDiffersFromSigner &&
         signatureType === 0 &&
         onChainFunder.isContract
       ) {
-        bestSigType = 2;
-        bestClient = new ClobClient(
-          CLOB_HOST,
-          POLYGON_CHAIN_ID,
+        bestSigType = 1;
+        bestClient = new ClobClient({
+          host: CLOB_HOST,
+          chain: Chain.POLYGON,
           signer,
           creds,
-          2,
-          funder || undefined,
-        );
+          signatureType: SignatureTypeV2.POLY_PROXY,
+          funderAddress: funder || undefined,
+        });
       }
 
       this.client = bestClient;
       this.status.signatureType = bestSigType;
       this.status.authenticated = Boolean(bestClient);
 
-      // Use CLOB reported collateral balance, falling back to verified Polygon on-chain USDC.e balance
+      // Sync active CLOB V2 order version from server immediately so first order signs cleanly
+      if (this.client) {
+        try {
+          await this.client.getVersion();
+        } catch {
+          // SDK automatically recovers version on first order if needed
+        }
+      }
+
       const onChainUsd = Math.max(
         onChainFunder.balanceUsd ?? 0,
         !funder ? (onChainSigner.balanceUsd ?? 0) : 0,
@@ -319,7 +341,7 @@ export class PolymarketClobAdapter {
   }
 
   /**
-   * Submits a real signed order ONLY when authenticated, liveTradingEnabled=true,
+   * Submits a real signed CLOB V2 order ONLY when authenticated, liveTradingEnabled=true,
    * not geoblocked, and tokenId is a genuine numeric Polymarket CLOB token ID.
    */
   public async submitLiveOrder(params: {
@@ -341,13 +363,18 @@ export class PolymarketClobAdapter {
       const rawShares = params.sizeUsd / clampedPrice;
       const shares = Math.max(5, Math.floor(rawShares * 100) / 100);
       const effectiveCost = shares * clampedPrice;
-      if (params.side === 'BUY' && typeof this.status.usdcBalance === 'number' && effectiveCost > this.status.usdcBalance + 0.01) {
+      if (
+        params.side === 'BUY' &&
+        typeof this.status.usdcBalance === 'number' &&
+        effectiveCost > this.status.usdcBalance + 0.01
+      ) {
         return {
           ok: false,
           reason: `Insufficient USDC.e ($${this.status.usdcBalance.toFixed(2)} available, order needs $${effectiveCost.toFixed(2)})`,
         };
       }
 
+      // CLOB V2 signature: createAndPostOrder(userOrder, options, orderType, postOnly, deferExec)
       const response = (await this.client.createAndPostOrder(
         {
           tokenID: params.tokenId,
@@ -357,20 +384,23 @@ export class PolymarketClobAdapter {
         },
         undefined,
         OrderType.GTC,
-        false,
         Boolean(params.postOnly),
-      )) as {
+        false,
+      )) as unknown as {
         orderID?: string;
         id?: string;
         errorMsg?: string;
         error?: string;
         success?: boolean;
-        status?: number;
+        status?: string | number;
       };
 
       const errMsg = response?.errorMsg || response?.error;
       if (errMsg || response?.success === false) {
-        return { ok: false, reason: errMsg || `Polymarket CLOB rejected order (status ${response?.status ?? 'unknown'})` };
+        return {
+          ok: false,
+          reason: errMsg || `Polymarket CLOB rejected order (status ${response?.status ?? 'unknown'})`,
+        };
       }
       const orderId = response?.orderID || response?.id;
       if (!orderId) {
