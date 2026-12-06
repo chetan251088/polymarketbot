@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   EngineSnapshot,
+  PerpDeskConfig,
+  PerpSymbol,
   ProtectionRulesConfig,
   StrategyControllerConfig,
   StrategyId,
@@ -182,6 +184,143 @@ export function useEngineStream() {
     return res.json();
   }, []);
 
+  const openPerpOrder = useCallback(
+    async (payload: {
+      symbol: PerpSymbol;
+      side: 'LONG' | 'SHORT';
+      leverage: number;
+      marginUsd: number;
+    }) => {
+      const res = await fetch('/api/perp/order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error('Failed to open perpetual position');
+      return res.json();
+    },
+    [],
+  );
+
+  const closePerpPosition = useCallback(async (id: string) => {
+    const res = await fetch(`/api/perp/${encodeURIComponent(id)}/close`, { method: 'POST' });
+    if (!res.ok) throw new Error('Failed to close perpetual position');
+    return res.json();
+  }, []);
+
+  const flattenPerpPositions = useCallback(async () => {
+    const res = await fetch('/api/perp/flatten', { method: 'POST' });
+    if (!res.ok) throw new Error('Failed to flatten perpetual positions');
+    return res.json();
+  }, []);
+
+  const updatePerpConfig = useCallback(async (patch: Partial<PerpDeskConfig>) => {
+    const res = await fetch('/api/perp/config', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) throw new Error('Failed to update perpetual config');
+    return res.json();
+  }, []);
+
+  const updateLearningConfig = useCallback(
+    async (patch: {
+      provider?: 'openrouter' | 'gemini';
+      openRouterModel?: string;
+      autoLearnEveryNTrades?: number;
+      autoApplyGuardrails?: boolean;
+      autoApplyReworks?: boolean;
+    }) => {
+      const res = await fetch('/api/learning/config', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const body = (await res.json()) as { ok: boolean; error?: string };
+      if (!res.ok) throw new Error(body.error ?? 'Failed to update AI learning config');
+      return body;
+    },
+    [],
+  );
+
+  const runAiLearningCycle = useCallback(async () => {
+    const res = await fetch('/api/learning/run', { method: 'POST' });
+    const body = (await res.json()) as { ok: boolean; error?: string };
+    if (!res.ok || !body.ok) {
+      throw new Error(body.error ?? 'AI learning cycle failed');
+    }
+    return body;
+  }, []);
+
+  const promoteMistakeCluster = useCallback(async (clusterId: string) => {
+    const res = await fetch(`/api/learning/clusters/${encodeURIComponent(clusterId)}/promote`, {
+      method: 'POST',
+    });
+    if (!res.ok) throw new Error('Failed to promote mistake cluster');
+    return res.json();
+  }, []);
+
+  const toggleGuardrail = useCallback(async (id: string, enabled: boolean) => {
+    const res = await fetch(`/api/learning/guardrails/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    if (!res.ok) throw new Error('Failed to toggle guardrail');
+    return res.json();
+  }, []);
+
+  const deleteGuardrail = useCallback(async (id: string) => {
+    const res = await fetch(`/api/learning/guardrails/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) throw new Error('Failed to delete guardrail');
+    return res.json();
+  }, []);
+
+  const actOnProposal = useCallback(
+    async (id: string, action: 'apply' | 'rollback' | 'dismiss') => {
+      const res = await fetch(`/api/learning/proposals/${encodeURIComponent(id)}/${action}`, {
+        method: 'POST',
+      });
+      if (!res.ok) throw new Error(`Failed to ${action} proposal`);
+      return res.json();
+    },
+    [],
+  );
+
+  const updateDynamicStrategy = useCallback(
+    async (id: string, patch: { enabled?: boolean; shadowOnly?: boolean }) => {
+      const res = await fetch(`/api/learning/strategies/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) throw new Error('Failed to update AI strategy');
+      return res.json();
+    },
+    [],
+  );
+
+  const deleteDynamicStrategy = useCallback(async (id: string) => {
+    const res = await fetch(`/api/learning/strategies/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) throw new Error('Failed to delete AI strategy');
+    return res.json();
+  }, []);
+
+  const saveJournalNote = useCallback(async (journalId: string, note: string) => {
+    const res = await fetch(`/api/learning/journal/${encodeURIComponent(journalId)}/note`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note }),
+    });
+    if (!res.ok) throw new Error('Failed to save operator note');
+    return res.json();
+  }, []);
+
   return {
     snapshot,
     connection,
@@ -195,5 +334,18 @@ export function useEngineStream() {
     sendTelegramCommand,
     updateTelegramPrefs,
     injectCatalyst,
+    openPerpOrder,
+    closePerpPosition,
+    flattenPerpPositions,
+    updatePerpConfig,
+    updateLearningConfig,
+    runAiLearningCycle,
+    promoteMistakeCluster,
+    toggleGuardrail,
+    deleteGuardrail,
+    actOnProposal,
+    updateDynamicStrategy,
+    deleteDynamicStrategy,
+    saveJournalNote,
   };
 }

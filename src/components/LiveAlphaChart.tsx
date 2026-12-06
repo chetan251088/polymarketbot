@@ -10,7 +10,17 @@ export function LiveAlphaChart({ market, activeExecutors }: LiveAlphaChartProps)
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [viewSeries, setViewSeries] = useState<'odds' | 'btc'>('odds');
 
-  const points = market.history;
+  const points = useMemo(
+    () =>
+      market.history.filter(
+        (p) =>
+          Number.isFinite(p.yesMid) &&
+          Number.isFinite(p.modelUpProb) &&
+          Number.isFinite(p.btcPrice) &&
+          Number.isFinite(p.priceToBeat),
+      ),
+    [market.history],
+  );
   const width = 760;
   const height = 232;
   const padL = 48;
@@ -29,9 +39,10 @@ export function LiveAlphaChart({ market, activeExecutors }: LiveAlphaChartProps)
     }
 
     if (effectiveSeries === 'odds') {
+      const safeMid = Number.isFinite(market.yesMid) ? market.yesMid : 0.5;
       const vals = points.flatMap((p) => [p.yesMid, p.modelUpProb]);
-      const rawMin = Math.min(...vals, market.yesMid);
-      const rawMax = Math.max(...vals, market.yesMid);
+      const rawMin = Math.min(...vals, safeMid);
+      const rawMax = Math.max(...vals, safeMid);
       const minY = Math.max(0.02, rawMin - 0.04);
       const maxY = Math.min(0.98, rawMax + 0.04);
       const span = Math.max(0.04, maxY - minY);

@@ -17,7 +17,7 @@ interface StrategiesViewProps {
 }
 
 export function StrategiesView({ snapshot, onUpdateStrategy }: StrategiesViewProps) {
-  const [expandedId, setExpandedId] = useState<StrategyId | null>('btc_latency_scalp');
+  const [expandedId, setExpandedId] = useState<StrategyId | null>('apex_crypto_scalper');
   const [originFilter, setOriginFilter] = useState<string>('all');
   const [drafts, setDrafts] = useState<Record<string, StrategyControllerConfig>>({});
   const [savedId, setSavedId] = useState<string | null>(null);
@@ -73,7 +73,7 @@ export function StrategiesView({ snapshot, onUpdateStrategy }: StrategiesViewPro
             Modular Strategy Controller Matrix ({snapshot.strategies.length})
           </h1>
           <p className="text-xs text-[#94A3B8] mt-0.5">
-            Uniting your Polymarket repo with flagship Hummingbot V2 (PMM Dynamic, MACD-BB V1, Grid Strike, XEMM) and Freqtrade (Supertrend + RSI) controllers.
+            Flagship Apex 6-Factor Microstructure Scalper &amp; Perp-Polymarket Delta-Hedge alongside Hummingbot V2, Freqtrade Core, and your Polymarket repo.
           </p>
         </div>
 
@@ -82,9 +82,10 @@ export function StrategiesView({ snapshot, onUpdateStrategy }: StrategiesViewPro
             {(
               [
                 ['all', 'All'],
+                ['Apex Quant Engine', 'Apex Flagship'],
+                ['Perp + Polymarket', 'Perp + Poly'],
                 ['Hummingbot V2', 'Hummingbot V2'],
                 ['Freqtrade Core', 'Freqtrade'],
-                ['Upgraded Repo', 'Your Repo'],
               ] as const
             ).map(([key, label]) => (
               <button

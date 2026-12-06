@@ -1,11 +1,15 @@
 import type {
   AggregatedBtcState,
+  ApexSignalState,
   DecisionTrace,
   EngineMode,
   EngineRuntimeState,
   EngineSnapshot,
   EquityPoint,
   NewsCatalystEvent,
+  PerpDeskConfig,
+  PerpPositionRecord,
+  PerpSymbol,
   PositionExecutorRecord,
   ProtectionLock,
   ProtectionRulesConfig,
@@ -16,8 +20,11 @@ import type {
   TelegramStatus,
 } from '../../shared/types.ts';
 import { PolymarketClobAdapter } from '../execution/polymarketClobAdapter.ts';
+import { PerpFeedService } from '../feeds/perpFeed.ts';
 import { PolymarketScanner } from '../feeds/polymarketScanner.ts';
 import { PriceAggregator } from '../feeds/priceAggregator.ts';
+import { AiLearningEngine, type HotMetricContext } from '../learning/aiLearningEngine.ts';
+import { computeApexSignal, PerpExecutionEngine } from './perpEngine.ts';
 import { ProtectionManager } from './protections.ts';
 import { DEFAULT_STRATEGIES, evaluateStrategyControllers } from './strategies.ts';
 
@@ -36,15 +43,19 @@ export interface EngineCallbacks {
 
 /**
  * PolyPulse Core HFT Engine.
- * Hot Plane: Sub-millisecond tick evaluation, 5 strategy controllers, Freqtrade protections,
- *            and autonomous Hummingbot TripleBarrier PositionExecutors.
+ * Hot Plane: Sub-millisecond tick evaluation, 10 strategy controllers (including Flagship Apex 6-Factor
+ *            Microstructure Scalper + Perpetuals/Polymarket Delta Hedge), Freqtrade protections,
+ *            and autonomous Hummingbot TripleBarrier PositionExecutors + Isolated Perpetual Engine.
  * Cold Plane: Coalesced state snapshots pushed to WebSocket subscribers & Telegram RPC.
  */
 export class PolyPulseEngine {
   public readonly aggregator = new PriceAggregator();
   public readonly scanner = new PolymarketScanner();
+  public readonly perpFeed = new PerpFeedService();
+  public readonly perpEngine = new PerpExecutionEngine();
   public readonly protections = new ProtectionManager();
   public readonly clobAdapter = new PolymarketClobAdapter();
+  public readonly learning = new AiLearningEngine();
 
   private strategies: StrategyControllerConfig[] = structuredClone(DEFAULT_STRATEGIES);
   private strategyMetrics: Record<StrategyId, StrategyMetrics>;
@@ -52,6 +63,7 @@ export class PolyPulseEngine {
   private closedExecutors: PositionExecutorRecord[] = [];
   private traces: DecisionTrace[] = [];
   private equityCurve: EquityPoint[] = [];
+  private latestApex: ApexSignalState;
 
   private latencySamplesUs: number[] = [];
   private lastBlockedTraceByKey = new Map<string, number>();
@@ -98,10 +110,22 @@ export class PolyPulseEngine {
 
   constructor() {
     this.strategyMetrics = this.initMetrics();
+    this.latestApex = computeApexSignal({
+      btc: this.aggregator.getState(),
+      btcPerp: this.perpFeed.getMarket('BTC-PERP'),
+      btc5m: this.scanner.getMarket('pm-btc-5m-updown'),
+    });
     this.equityCurve.push({
       ts: Date.now(),
       equityUsd: STARTING_EQUITY_USD,
       realizedPnlUsd: 0,
+    });
+    this.learning.bindContext({
+      getStrategies: () => structuredClone(this.strategies),
+      getStrategyMetrics: () => structuredClone(this.strategyMetrics),
+      getRecentTraces: () => this.traces.slice(0, 40).map((t) => ({ ...t })),
+      applyStrategyPatch: (id, patch) => this.updateStrategy(id, patch),
+      onAlert: (msg) => this.callbacks.onAlert?.('protection', msg),
     });
   }
 
@@ -146,12 +170,14 @@ export class PolyPulseEngine {
     });
     this.aggregator.start();
     this.scanner.start();
+    this.perpFeed.start();
     void this.clobAdapter.initializeAndVerify();
   }
 
   public stop(): void {
     this.aggregator.stop();
     this.scanner.stop();
+    this.perpFeed.stop();
   }
 
   /**
@@ -161,13 +187,46 @@ export class PolyPulseEngine {
     const startNs = performance.now();
     const now = Date.now();
 
-    // 1. Update Polymarket fair value, lagging CLOB books, OFI & toxicity
+    // 1. Update Polymarket fair value, lagging CLOB books, OFI, toxicity & Live Perpetual Feed
     this.scanner.onBtcTick(btc);
+    this.perpFeed.onSpotBtcTick(btc);
 
-    // 2. Mark-to-market all active Hummingbot PositionExecutors & evaluate TripleBarriers
+    const btcPerp = this.perpFeed.getMarket('BTC-PERP');
+    const btc5m = this.scanner.getMarket('pm-btc-5m-updown');
+    this.latestApex = computeApexSignal({ btc, btcPerp, btc5m });
+
+    // 2. Mark-to-market all active Polymarket PositionExecutors & Perpetual Futures Positions
     this.updateActiveExecutors(now);
+    const apexStrat = this.strategies.find((s) => s.id === 'apex_crypto_scalper');
+    const hedgeStrat = this.strategies.find((s) => s.id === 'perp_polymarket_hedge');
+    this.perpEngine.onTick({
+      now,
+      armed: this.engine.armed && !this.engine.killSwitchEngaged,
+      allowNewEntries: this.engine.mode === 'paper',
+      apexEnabled: Boolean(apexStrat?.enabled),
+      hedgeStrategyEnabled: Boolean(hedgeStrat?.enabled),
+      apex: this.latestApex,
+      perpMarkets: this.perpFeed.getMarkets(),
+      activePolymarketExecutors: this.activeExecutors,
+      onAlert: (kind, msg) => this.callbacks.onAlert?.(kind, msg),
+      onPositionOpened: (pos) => {
+        this.learning.captureEntrySnapshot(pos.id, {
+          btc,
+          apex: this.latestApex,
+          btcPerp,
+          market: btc5m,
+        });
+      },
+      onPositionClosed: (pos) => {
+        this.learning.recordClosedPerp(pos, {
+          btc,
+          apex: this.latestApex,
+          btcPerp,
+        });
+      },
+    });
 
-    // 3. Evaluate modular 5-strategy Controller Bus
+    // 3. Evaluate modular 10-strategy Controller Bus (including Apex Flagship & Perp-Polymarket Arb)
     const markets = this.scanner.getMarkets();
     const catalysts = this.scanner.getCatalysts();
     const intents = evaluateStrategyControllers({
@@ -175,6 +234,8 @@ export class PolyPulseEngine {
       btc,
       markets,
       catalysts,
+      apex: this.latestApex,
+      btcPerp,
     });
 
     for (const intent of intents) {
@@ -209,6 +270,33 @@ export class PolyPulseEngine {
         netEdgePct: intent.netEdgePct,
         proposedUsd: sizing.approvedUsd,
       });
+
+      // Atomic Hot-Loop AI Mistake Guardrail Check (<5us, zero I/O)
+      const hotCtx: HotMetricContext = {
+        toxicityScore: market.toxicityScore,
+        spreadBps: market.spreadBps,
+        absVelocity: Math.abs(btc.velocityPerSec),
+        absOfi: Math.abs(market.ofiScore),
+        secondsRemaining: market.secondsRemaining,
+        apexComposite: this.latestApex.compositeScore,
+        apexAbsScore: Math.abs(this.latestApex.compositeScore),
+        perpBasisBps: btcPerp.basisBps,
+        cvd10sUsd: btcPerp.cvd10sUsd,
+        rsi14: btc.indicators.rsi14,
+        bbPercentB: btc.indicators.bbPercentB,
+        bbWidthBps: btc.indicators.bbWidthBps,
+        feedSpreadBps: btc.feedSpreadBps,
+      };
+      const aiGuard = this.learning.checkMistakeGuardrails(strat.id, hotCtx);
+      gateResult.gates.push({
+        gateName: 'AI Mistake Guardrail',
+        passed: aiGuard.allowed,
+        detail: aiGuard.detail,
+      });
+      if (!aiGuard.allowed && gateResult.allowed) {
+        gateResult.allowed = false;
+        gateResult.blockReason = aiGuard.detail;
+      }
 
       if (gateResult.allowed && sizing.approvedUsd >= 15) {
         metrics.signalsApproved += 1;
@@ -270,6 +358,12 @@ export class PolyPulseEngine {
           trailingStopPrice: null,
         };
         this.activeExecutors.unshift(executor);
+        this.learning.captureEntrySnapshot(executor.id, {
+          btc,
+          apex: this.latestApex,
+          btcPerp,
+          market,
+        });
         this.recalculatePortfolio(now);
 
         this.callbacks.onAlert?.(
@@ -311,6 +405,100 @@ export class PolyPulseEngine {
             gates: gateResult.gates,
           });
         }
+      }
+    }
+
+    // 3b. Evaluate AI-Created Declarative Strategies (Shadow Sandbox + Live Promoted, <10us, zero eval)
+    const dynamicIntents = this.learning.evaluateDynamicStrategiesHot({
+      now,
+      btc,
+      apex: this.latestApex,
+      btcPerp,
+      markets,
+    });
+    if (dynamicIntents.length > 0 && apexStrat) {
+      for (const dIntent of dynamicIntents) {
+        const market = markets.find((m) => m.id === dIntent.marketId);
+        if (!market) continue;
+        const sizing = this.protections.calculateKellySize(
+          dIntent.netEdgePct,
+          dIntent.entryPrice,
+          { ...apexStrat, maxAllocationUsd: dIntent.maxAllocationUsd },
+          this.engine.availableCashUsd,
+        );
+        const gateResult = this.protections.evaluateGates({
+          engine: this.engine,
+          btc,
+          market,
+          strategy: { ...apexStrat, maxAllocationUsd: dIntent.maxAllocationUsd },
+          activeExecutors: this.activeExecutors,
+          netEdgePct: dIntent.netEdgePct,
+          proposedUsd: sizing.approvedUsd,
+        });
+        if (!gateResult.allowed || sizing.approvedUsd < 15) continue;
+
+        const traceId = `tr-ai-${now}-${Math.random().toString(36).slice(2, 6)}`;
+        this.pushTrace({
+          id: traceId,
+          timestamp: now,
+          controllerId: 'apex_crypto_scalper',
+          controllerName: `AI: ${dIntent.dynamicStrategyName}`,
+          marketId: market.id,
+          marketQuestion: market.question,
+          action: dIntent.side === 'YES' ? 'BUY_YES' : 'BUY_NO',
+          outcome: 'EXECUTED',
+          summary: dIntent.summary,
+          inputs: {
+            btcSpot: btc.medianPrice,
+            priceToBeat: market.priceToBeat,
+            distanceUsd: market.priceToBeat > 0 ? btc.medianPrice - market.priceToBeat : 0,
+            velocityPerSec: btc.velocityPerSec,
+            modelProb: dIntent.modelProb,
+            marketImpliedProb: dIntent.marketImpliedProb,
+            rawEdgePct: dIntent.rawEdgePct,
+            netEdgePct: dIntent.netEdgePct,
+            ofiScore: market.ofiScore,
+            spreadBps: market.spreadBps,
+            toxicityScore: market.toxicityScore,
+            feedSpreadBps: btc.feedSpreadBps,
+          },
+          sizing,
+          gates: gateResult.gates,
+        });
+
+        const execId = `ex-ai-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+        const shares = sizing.approvedUsd / Math.max(0.03, dIntent.entryPrice);
+        const executor: PositionExecutorRecord = {
+          id: execId,
+          traceId,
+          controllerId: 'apex_crypto_scalper',
+          controllerName: `AI: ${dIntent.dynamicStrategyName}`,
+          marketId: market.id,
+          marketQuestion: market.question,
+          side: dIntent.side,
+          status: 'ACTIVE',
+          entryPrice: dIntent.entryPrice,
+          markPrice: dIntent.entryPrice,
+          peakPrice: dIntent.entryPrice,
+          sizeUsd: sizing.approvedUsd,
+          shares: Math.round(shares * 100) / 100,
+          unrealizedPnlUsd: 0,
+          unrealizedPnlPct: 0,
+          realizedPnlUsd: null,
+          openedAt: now,
+          closedAt: null,
+          closeReason: null,
+          tripleBarrier: { ...dIntent.tripleBarrier },
+          trailingStopPrice: null,
+        };
+        this.activeExecutors.unshift(executor);
+        this.learning.captureEntrySnapshot(executor.id, {
+          btc,
+          apex: this.latestApex,
+          btcPerp,
+          market,
+        });
+        this.recalculatePortfolio(now);
       }
     }
 
@@ -485,6 +673,17 @@ export class PolyPulseEngine {
       { executorId: exec.id },
     );
 
+    // O(1) push into Cold-Plane AI Learning Trade Journal (zero hot-loop blocking)
+    if (exec.controllerName.startsWith('AI: ')) {
+      this.learning.recordDynamicStrategyLiveClose(exec.controllerName.slice(4), realized);
+    }
+    this.learning.recordClosedPolymarket(exec, {
+      btc: this.aggregator.getState(),
+      apex: this.latestApex,
+      btcPerp: this.perpFeed.getMarket('BTC-PERP'),
+      market: this.scanner.getMarket(exec.marketId),
+    });
+
     return exec;
   }
 
@@ -493,7 +692,62 @@ export class PolyPulseEngine {
     for (const id of ids) {
       this.closeExecutor(id, reason);
     }
-    return ids.length;
+    const perpClosed = this.perpEngine.flattenAll(reason);
+    return ids.length + perpClosed;
+  }
+
+  public openPerpPosition(params: {
+    symbol: PerpSymbol;
+    side: 'LONG' | 'SHORT';
+    leverage?: number;
+    marginUsd?: number;
+    rationale?: string;
+  }): PerpPositionRecord | null {
+    const market = this.perpFeed.getMarket(params.symbol);
+    const opened = this.perpEngine.openPosition({
+      symbol: params.symbol,
+      side: params.side,
+      leverage: params.leverage,
+      marginUsd: params.marginUsd,
+      market,
+      source: 'MANUAL_OPERATOR',
+      rationale:
+        params.rationale ??
+        `Operator manual ${params.side} ${params.symbol} (${params.leverage ?? this.perpEngine.getConfig().defaultLeverage}x) at $${market.markPrice.toFixed(2)}.`,
+    });
+    if (opened) {
+      this.learning.captureEntrySnapshot(opened.id, {
+        btc: this.aggregator.getState(),
+        apex: this.latestApex,
+        btcPerp: this.perpFeed.getMarket('BTC-PERP'),
+        market: this.scanner.getMarket('pm-btc-5m-updown'),
+      });
+      this.callbacks.onAlert?.(
+        'entry',
+        `OPENED PERP ${opened.side} ${opened.symbol} ${opened.leverage}x\nEntry: $${opened.entryPrice.toFixed(2)} · Margin: $${opened.marginUsd} (Notional $${opened.notionalUsd})\nTP: $${opened.takeProfitPrice.toFixed(2)} · SL: $${opened.stopLossPrice.toFixed(2)}`,
+      );
+    }
+    return opened;
+  }
+
+  public closePerpPosition(id: string, reason = 'Operator Manual Close'): PerpPositionRecord | null {
+    const closed = this.perpEngine.closePosition(id, reason);
+    if (closed) {
+      this.learning.recordClosedPerp(closed, {
+        btc: this.aggregator.getState(),
+        apex: this.latestApex,
+        btcPerp: this.perpFeed.getMarket('BTC-PERP'),
+      });
+    }
+    return closed;
+  }
+
+  public flattenPerpPositions(reason = 'Perp Desk Flatten All'): number {
+    return this.perpEngine.flattenAll(reason);
+  }
+
+  public updatePerpConfig(patch: Partial<PerpDeskConfig>): PerpDeskConfig {
+    return this.perpEngine.updateConfig(patch);
   }
 
   private recalculatePortfolio(now: number): void {
@@ -566,7 +820,7 @@ export class PolyPulseEngine {
       void this.clobAdapter.cancelAllLiveOrders();
       this.callbacks.onAlert?.(
         'kill',
-        `EMERGENCY KILL SWITCH ENGAGED\nAll trading halted immediately. Flattened ${closedCount} open executor(s). Send /start after review to re-arm.`,
+        `EMERGENCY KILL SWITCH ENGAGED\nAll trading halted immediately. Flattened ${closedCount} open Polymarket & Perpetual position(s). Send /start after review to re-arm.`,
       );
     } else if (action === 'reset_kill' || action === 'arm') {
       this.engine.killSwitchEngaged = false;
@@ -622,7 +876,7 @@ export class PolyPulseEngine {
     this.pushTrace({
       id: traceId,
       timestamp: now,
-      controllerId: 'btc_latency_scalp',
+      controllerId: 'apex_crypto_scalper',
       controllerName: 'Manual Force Entry (Telegram RPC)',
       marketId: market.id,
       marketQuestion: market.question,
@@ -718,9 +972,10 @@ export class PolyPulseEngine {
   public exportConfigBundle(): Record<string, unknown> {
     return {
       exportedAt: new Date().toISOString(),
-      architecture: 'PolyPulse Hybrid (Hummingbot V2 Controller-Executor + Freqtrade Protections)',
+      architecture: 'PolyPulse Hybrid (Apex Quant Scalper + Perpetuals + Hummingbot V2 + Freqtrade)',
       executionMode: this.engine.mode,
       strategies: this.strategies,
+      perpConfig: this.perpEngine.getConfig(),
       protections: this.protections.getConfig(),
     };
   }
@@ -729,7 +984,11 @@ export class PolyPulseEngine {
     return {
       engine: { ...this.engine },
       btc: this.aggregator.getState(),
-      feeds: [...this.aggregator.getFeedStatuses(), ...this.scanner.getFeedStatuses()],
+      feeds: [
+        ...this.aggregator.getFeedStatuses(),
+        this.perpFeed.getFeedStatus(),
+        ...this.scanner.getFeedStatuses(),
+      ],
       markets: this.scanner.getMarkets(),
       strategies: structuredClone(this.strategies),
       strategyMetrics: structuredClone(this.strategyMetrics),
@@ -743,6 +1002,14 @@ export class PolyPulseEngine {
       clob: this.clobAdapter.getStatus(),
       catalysts: this.scanner.getCatalysts(),
       equityCurve: this.equityCurve.slice(-80),
+      apex: structuredClone(this.latestApex),
+      perpMarkets: this.perpFeed.getMarkets(),
+      perpLiquidations: this.perpFeed.getLiquidations(),
+      perpPositions: this.perpEngine.getOpenPositions(),
+      perpClosedPositions: this.perpEngine.getClosedPositions(),
+      perpConfig: this.perpEngine.getConfig(),
+      perpSummary: this.perpEngine.getSummary(this.activeExecutors),
+      learning: this.learning.getState(),
     };
   }
 }

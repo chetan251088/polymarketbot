@@ -7,19 +7,22 @@ import type {
 } from '../../shared/types.ts';
 
 function clamp(v: number, min: number, max: number): number {
+  if (!Number.isFinite(v)) return (min + max) / 2;
   return Math.max(min, Math.min(max, v));
 }
 
 /** Standard normal CDF approximation (Abramowitz & Stegun) for binary option fair probability */
 function normalCdf(z: number): number {
-  const t = 1 / (1 + 0.2316419 * Math.abs(z));
-  const d = 0.3989422804014327 * Math.exp((-z * z) / 2);
+  if (!Number.isFinite(z)) return 0.5;
+  const clampedZ = Math.max(-10, Math.min(10, z));
+  const t = 1 / (1 + 0.2316419 * Math.abs(clampedZ));
+  const d = 0.3989422804014327 * Math.exp((-clampedZ * clampedZ) / 2);
   const prob =
     d *
     t *
     (0.31938153 +
       t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-  return z >= 0 ? 1 - prob : prob;
+  return clampedZ >= 0 ? 1 - prob : prob;
 }
 
 interface GammaRawMarket {
@@ -170,15 +173,17 @@ export class PolymarketScanner {
     baseDepth: number,
     skew = 0,
   ): OrderBookLevel[] {
+    const safeTop = clamp(topPrice, 0.02, 0.98);
+    const safeSkew = clamp(skew, -1, 1);
     const levels: OrderBookLevel[] = [];
     const step = 0.004;
     for (let i = 0; i < 6; i++) {
       const price = clamp(
-        side === 'bid' ? topPrice - i * step : topPrice + i * step,
+        side === 'bid' ? safeTop - i * step : safeTop + i * step,
         0.01,
         0.99,
       );
-      const skewMult = side === 'bid' ? 1 + skew * 0.65 : 1 - skew * 0.65;
+      const skewMult = side === 'bid' ? 1 + safeSkew * 0.65 : 1 - safeSkew * 0.65;
       const size = Math.round(
         Math.max(40, baseDepth * (1 + i * 0.35) * skewMult * (0.85 + Math.random() * 0.3)),
       );
@@ -192,6 +197,8 @@ export class PolymarketScanner {
    * lagging CLOB market odds, order flow imbalance, parity sum, and toxicity.
    */
   public onBtcTick(btc: AggregatedBtcState): void {
+    if (!Number.isFinite(btc.medianPrice) || btc.medianPrice <= 0) return;
+
     const now = Date.now();
     this.clobStatus.ticksPerSec = Math.max(1.8, Math.round((btc.sourcesActive + 1) * 1.4 * 10) / 10);
 
@@ -201,37 +208,47 @@ export class PolymarketScanner {
       if (!m) continue;
 
       const is5m = id === 'pm-btc-5m-updown';
-      const refPrice = is5m ? btc.referencePrice5m : btc.referencePrice15m;
+      const rawRef = is5m ? btc.referencePrice5m : btc.referencePrice15m;
+      const refPrice = Number.isFinite(rawRef) && rawRef > 0 ? rawRef : btc.medianPrice;
       const remSec = is5m ? btc.window5mRemainingSec : btc.window15mRemainingSec;
 
-      // Reset history cleanly on new 5m/15m window roll
-      if (Math.abs(m.priceToBeat - refPrice) > 0.01 && remSec > m.windowSeconds - 6) {
+      // Reset history cleanly on new 5m/15m window roll OR when initial seed deviates >15% from live spot
+      const anchorDrifted =
+        m.priceToBeat <= 0 ||
+        !Number.isFinite(m.priceToBeat) ||
+        Math.abs(m.priceToBeat - btc.medianPrice) / btc.medianPrice > 0.15;
+      if (anchorDrifted || (Math.abs(m.priceToBeat - refPrice) > 0.01 && remSec > m.windowSeconds - 6)) {
         m.priceToBeat = refPrice;
         m.history = [];
-      } else if (m.priceToBeat === 0) {
-        m.priceToBeat = refPrice;
       }
 
       m.secondsRemaining = remSec;
 
-      // Digital option fair probability P(S_T > K) incorporating live spot velocity drift
-      const sigmaPerSqrtSec = Math.max(0.00018, (btc.volatilityBps / 10_000) / Math.sqrt(60));
+      // Digital option fair probability P(S_T > K) incorporating bounded live spot velocity drift
+      const safeVolBps = Number.isFinite(btc.volatilityBps) ? btc.volatilityBps : 14.5;
+      const safeVelocity = clamp(btc.velocityPerSec, -250, 250);
+      const sigmaPerSqrtSec = Math.max(0.00018, (safeVolBps / 10_000) / Math.sqrt(60));
       const tau = Math.max(8, remSec);
-      const driftProjection = btc.velocityPerSec * Math.min(14, tau * 0.15);
-      const projectedSpot = btc.medianPrice + driftProjection;
+      const rawDrift = safeVelocity * Math.min(14, tau * 0.15);
+      const boundedDrift = clamp(rawDrift, -btc.medianPrice * 0.08, btc.medianPrice * 0.08);
+      const projectedSpot = Math.max(1, btc.medianPrice + boundedDrift);
       const logMoneyness = Math.log(projectedSpot / Math.max(1, m.priceToBeat));
       const zScore = logMoneyness / (sigmaPerSqrtSec * Math.sqrt(tau));
       const fairUp = clamp(normalCdf(zScore), 0.04, 0.96);
       m.modelUpProb = fairUp;
 
       // Polymarket CLOB odds lag spot velocity briefly (creates real latency scalp edge)
+      const prevYesMid = Number.isFinite(m.yesMid) ? m.yesMid : fairUp;
+      const prevOfi = Number.isFinite(m.ofiScore) ? m.ofiScore : 0;
+      const prevTox = Number.isFinite(m.toxicityScore) ? m.toxicityScore : 0.14;
+
       const lagAlpha = is5m ? 0.24 : 0.16;
       const microNoise = (Math.random() - 0.5) * 0.004;
-      const nextYesMid = clamp(m.yesMid + (fairUp - m.yesMid) * lagAlpha + microNoise, 0.04, 0.96);
+      const nextYesMid = clamp(prevYesMid + (fairUp - prevYesMid) * lagAlpha + microNoise, 0.04, 0.96);
 
       // Dynamic spread widens slightly under high velocity/toxicity
       const halfSpread = clamp(
-        0.0045 + Math.abs(btc.velocityPerSec) * 0.00018 + (btc.feedSpreadBps > 8 ? 0.004 : 0),
+        0.0045 + Math.abs(safeVelocity) * 0.00018 + (btc.feedSpreadBps > 8 ? 0.004 : 0),
         0.003,
         0.022,
       );
@@ -249,26 +266,26 @@ export class PolymarketScanner {
 
       // Order Flow Imbalance (OFI) from spot velocity + book skew
       const targetOfi = clamp(
-        btc.velocityPerSec / 18 + (fairUp - m.yesMid) * 6 + (Math.random() - 0.5) * 0.16,
+        safeVelocity / 18 + (fairUp - m.yesMid) * 6 + (Math.random() - 0.5) * 0.16,
         -0.96,
         0.96,
       );
-      m.ofiScore = Math.round((m.ofiScore * 0.65 + targetOfi * 0.35) * 1000) / 1000;
+      m.ofiScore = Math.round(clamp(prevOfi * 0.65 + targetOfi * 0.35, -0.96, 0.96) * 1000) / 1000;
 
       // VPIN-Lite Toxicity Score (adverse selection risk)
       const rawToxicity = clamp(
         Math.abs(m.ofiScore) * 0.45 +
-          Math.min(0.45, Math.abs(btc.velocityPerSec) / 45) +
+          Math.min(0.45, Math.abs(safeVelocity) / 45) +
           (btc.feedSpreadBps > 10 ? 0.25 : 0),
         0.04,
         0.96,
       );
-      m.toxicityScore = Math.round((m.toxicityScore * 0.7 + rawToxicity * 0.3) * 1000) / 1000;
+      m.toxicityScore = Math.round(clamp(prevTox * 0.7 + rawToxicity * 0.3, 0.04, 0.96) * 1000) / 1000;
 
       m.bids = this.buildOrderBook(m.yesBid, 'bid', is5m ? 1400 : 1900, m.ofiScore);
       m.asks = this.buildOrderBook(m.yesAsk, 'ask', is5m ? 1400 : 1900, m.ofiScore);
 
-      // Append chart history point (max 120 points ~ 1-2 min high-res window)
+      // Append chart history point (max 140 points ~ 1-2 min high-res window)
       const lastPt = m.history[m.history.length - 1];
       if (!lastPt || now - lastPt.ts >= 750) {
         m.history.push({
@@ -283,10 +300,11 @@ export class PolymarketScanner {
     }
 
     // Detect real spot momentum / volatility impulse catalyst for News & Event Sniper
-    if (Math.abs(btc.velocityPerSec) > 14 && now - this.lastCatalystVelocityTs > 18_000) {
+    const safeVelCat = clamp(btc.velocityPerSec, -250, 250);
+    if (Math.abs(safeVelCat) > 14 && now - this.lastCatalystVelocityTs > 18_000) {
       this.lastCatalystVelocityTs = now;
-      const bullish = btc.velocityPerSec > 0;
-      const moveAbs = Math.abs(btc.velocityPerSec).toFixed(1);
+      const bullish = safeVelCat > 0;
+      const moveAbs = Math.abs(safeVelCat).toFixed(1);
       this.pushCatalyst({
         id: `cat-${now}`,
         timestamp: now,
@@ -295,7 +313,7 @@ export class PolymarketScanner {
           ? `BTC aggressive sweep +$${moveAbs}/s across spot venues — CLOB odds repricing`
           : `BTC liquidation sweep -$${moveAbs}/s across spot venues — downside bid shock`,
         sentiment: bullish ? 'bullish' : 'bearish',
-        impactScore: clamp(Math.abs(btc.velocityPerSec) / 30, 0.45, 0.95),
+        impactScore: clamp(Math.abs(safeVelCat) / 30, 0.45, 0.95),
         marketTag: 'BTC 5m',
       });
     }
@@ -303,8 +321,10 @@ export class PolymarketScanner {
     // Keep live Gamma secondary markets gently updated with microstructure ticks
     for (const m of this.markets.values()) {
       if (m.id === 'pm-btc-5m-updown' || m.id === 'pm-btc-15m-updown') continue;
+      const prevMid = Number.isFinite(m.yesMid) ? m.yesMid : 0.5;
+      const prevOfi = Number.isFinite(m.ofiScore) ? m.ofiScore : 0;
       const drift = (Math.random() - 0.5) * 0.0025;
-      m.yesMid = Math.round(clamp(m.yesMid + drift, 0.04, 0.96) * 1000) / 1000;
+      m.yesMid = Math.round(clamp(prevMid + drift, 0.04, 0.96) * 1000) / 1000;
       const hs = 0.006;
       const parityDip = Math.random() < 0.025 ? 0.014 : 0;
       m.yesBid = Math.round(clamp(m.yesMid - hs, 0.02, 0.97) * 1000) / 1000;
@@ -315,7 +335,7 @@ export class PolymarketScanner {
       m.paritySumAsk = Math.round((m.yesAsk + m.noAsk) * 10000) / 10000;
       m.spreadBps = Math.round(((m.yesAsk - m.yesBid) / Math.max(0.05, m.yesMid)) * 10_000);
       m.modelUpProb = clamp(m.yesMid + (Math.random() - 0.5) * 0.022, 0.04, 0.96);
-      m.ofiScore = Math.round(clamp(m.ofiScore * 0.8 + (Math.random() - 0.5) * 0.3, -0.9, 0.9) * 1000) / 1000;
+      m.ofiScore = Math.round(clamp(prevOfi * 0.8 + (Math.random() - 0.5) * 0.3, -0.9, 0.9) * 1000) / 1000;
       m.toxicityScore = Math.round(clamp(0.12 + Math.abs(m.ofiScore) * 0.4, 0.05, 0.85) * 1000) / 1000;
       m.bids = this.buildOrderBook(m.yesBid, 'bid', 2200, m.ofiScore);
       m.asks = this.buildOrderBook(m.yesAsk, 'ask', 2200, m.ofiScore);

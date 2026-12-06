@@ -1,6 +1,8 @@
 import type {
   AggregatedBtcState,
+  ApexSignalState,
   NewsCatalystEvent,
+  PerpMarketSnapshot,
   PolymarketContract,
   StrategyControllerConfig,
   StrategyId,
@@ -20,6 +22,50 @@ export interface ControllerIntent {
 }
 
 export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
+  {
+    id: 'apex_crypto_scalper',
+    name: 'Apex 6-Factor Microstructure Scalper (Flagship)',
+    shortName: 'Apex Scalper',
+    category: 'Flagship Scalper',
+    origin: 'Apex Quant Engine',
+    description:
+      'Best-in-class 6-factor institutional crypto scalper fusing Perp-Spot lead basis, live Taker CVD flow, liquidation cascade sweeps, OFI acceleration, volatility squeeze regime, and funding crowding tilt across Polymarket + BTC-PERP.',
+    enabled: true,
+    maxAllocationUsd: 600,
+    minEdgePct: 0.011,
+    cooldownSec: 10,
+    maxSpreadBps: 360,
+    kellyMultiplier: 0.3,
+    tripleBarrier: {
+      takeProfitPct: 0.052,
+      stopLossPct: 0.026,
+      trailingActivationPct: 0.02,
+      trailingDeltaPct: 0.009,
+      timeLimitSec: 85,
+    },
+  },
+  {
+    id: 'perp_polymarket_hedge',
+    name: 'Perp-Polymarket Basis & Delta-Hedge Arb',
+    shortName: 'Perp+Poly Arb',
+    category: 'Perpetual + Binary',
+    origin: 'Perp + Polymarket',
+    description:
+      'Exploits perp-to-spot lead basis dislocations on Polymarket 5m/15m binaries while pairing directional Polymarket exposure with automatic isolated BTC-PERP delta hedges.',
+    enabled: true,
+    maxAllocationUsd: 520,
+    minEdgePct: 0.01,
+    cooldownSec: 14,
+    maxSpreadBps: 380,
+    kellyMultiplier: 0.28,
+    tripleBarrier: {
+      takeProfitPct: 0.038,
+      stopLossPct: 0.022,
+      trailingActivationPct: 0.016,
+      trailingDeltaPct: 0.008,
+      timeLimitSec: 110,
+    },
+  },
   {
     id: 'btc_latency_scalp',
     name: 'BTC 5m/15m Latency Scalp',
@@ -201,16 +247,18 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
 const MODELED_FEE_PCT = 0.0025; // 25 bps effective CLOB taker + slippage buffer
 
 /**
- * Evaluates all 8 modular Strategy Controllers (User Repo + Hummingbot V2 + Freqtrade Core)
- * against live aggregated BTC state, technical indicators, Polymarket contracts, and catalysts.
+ * Evaluates all 10 modular Strategy Controllers (Apex Flagship + Perp-Poly Arb + User Repo + Hummingbot V2 + Freqtrade Core)
+ * against live aggregated BTC state, perpetual microstructure, technical indicators, Polymarket contracts, and catalysts.
  */
 export function evaluateStrategyControllers(params: {
   strategies: StrategyControllerConfig[];
   btc: AggregatedBtcState;
   markets: PolymarketContract[];
   catalysts: NewsCatalystEvent[];
+  apex?: ApexSignalState;
+  btcPerp?: PerpMarketSnapshot;
 }): ControllerIntent[] {
-  const { strategies, btc, markets, catalysts } = params;
+  const { strategies, btc, markets, catalysts, apex, btcPerp } = params;
   const intents: ControllerIntent[] = [];
   const now = Date.now();
   const ind = btc.indicators;
@@ -220,6 +268,65 @@ export function evaluateStrategyControllers(params: {
 
   for (const strat of strategies) {
     if (!strat.enabled) continue;
+
+    // 0A. FLAGSHIP: Apex 6-Factor Institutional Crypto Microstructure Scalper
+    if (strat.id === 'apex_crypto_scalper' && apex && apex.actionable && apex.bias !== 'NEUTRAL') {
+      const target = btc5m && btc5m.secondsRemaining > 22 ? btc5m : btc15m;
+      if (target && target.secondsRemaining > 22) {
+        const buyYes = apex.bias === 'LONG';
+        const entry = buyYes ? target.yesAsk : target.noAsk;
+        const baseProb = buyYes ? target.modelUpProb : 1 - target.modelUpProb;
+        const apexBoost = Math.min(0.068, (Math.abs(apex.compositeScore) / 100) * 0.065);
+        const modelSideProb = Math.min(0.96, baseProb + apexBoost);
+        const rawEdge = modelSideProb - entry;
+        const netEdge = rawEdge - MODELED_FEE_PCT;
+        if (rawEdge > 0.007) {
+          intents.push({
+            controllerId: strat.id,
+            marketId: target.id,
+            action: buyYes ? 'BUY_YES' : 'BUY_NO',
+            side: buyYes ? 'YES' : 'NO',
+            entryPrice: entry,
+            modelProb: modelSideProb,
+            marketImpliedProb: entry,
+            rawEdgePct: rawEdge,
+            netEdgePct: netEdge,
+            summary: `[APEX ${apex.regime}] Score ${apex.compositeScore >= 0 ? '+' : ''}${apex.compositeScore}/100 (${apex.confidencePct}% conf) · ${apex.summary}`,
+          });
+        }
+      }
+    }
+
+    // 0B. Perp-Polymarket Basis & Delta-Hedge Arbitrage
+    if (strat.id === 'perp_polymarket_hedge' && btcPerp && btc5m && btc5m.secondsRemaining > 28) {
+      const basisStrong = Math.abs(btcPerp.basisBps) >= 2.2;
+      const cvdAligned = Math.sign(btcPerp.cvd10sUsd) === Math.sign(btcPerp.basisBps);
+      if (basisStrong && cvdAligned) {
+        const buyYes = btcPerp.basisBps > 0;
+        const entry = buyYes ? btc5m.yesAsk : btc5m.noAsk;
+        const leadShift = Math.min(0.052, Math.abs(btcPerp.basisBps) * 0.0048);
+        const modelSideProb = Math.min(
+          0.95,
+          (buyYes ? btc5m.modelUpProb : 1 - btc5m.modelUpProb) + leadShift,
+        );
+        const rawEdge = modelSideProb - entry;
+        const netEdge = rawEdge - MODELED_FEE_PCT;
+        if (rawEdge > 0.006) {
+          intents.push({
+            controllerId: strat.id,
+            marketId: btc5m.id,
+            action: buyYes ? 'BUY_YES' : 'BUY_NO',
+            side: buyYes ? 'YES' : 'NO',
+            entryPrice: entry,
+            modelProb: modelSideProb,
+            marketImpliedProb: entry,
+            rawEdgePct: rawEdge,
+            netEdgePct: netEdge,
+            summary: `Perp-Spot Basis ${btcPerp.basisBps >= 0 ? '+' : ''}${btcPerp.basisBps.toFixed(2)} bps + Taker CVD ${btcPerp.cvd10sUsd >= 0 ? '+' : '-'}$${Math.round(Math.abs(btcPerp.cvd10sUsd) / 1000)}k leading Polymarket CLOB; paired with auto BTC-PERP delta hedge.`,
+          });
+        }
+      }
+    }
 
     // 1. BTC 5m/15m Latency Scalp (Upgraded from user's btc_scalp.py)
     if (strat.id === 'btc_latency_scalp') {

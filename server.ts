@@ -14,6 +14,8 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const STRATEGY_IDS = [
+  'apex_crypto_scalper',
+  'perp_polymarket_hedge',
   'btc_latency_scalp',
   'clob_market_maker',
   'yes_no_parity_arb',
@@ -261,6 +263,222 @@ async function startServer(): Promise<void> {
     const status = await engine.clobAdapter.initializeAndVerify();
     broadcastState();
     res.json({ ok: true, clob: status });
+  });
+
+  const perpOrderSchema = z.object({
+    symbol: z.enum(['BTC-PERP', 'ETH-PERP', 'SOL-PERP']),
+    side: z.enum(['LONG', 'SHORT']),
+    leverage: z.number().min(1).max(25).optional(),
+    marginUsd: z.number().min(25).max(5000).optional(),
+  });
+
+  const perpConfigSchema = z.object({
+    autoScalpEnabled: z.boolean().optional(),
+    autoDeltaHedgeEnabled: z.boolean().optional(),
+    defaultLeverage: z.number().min(1).max(25).optional(),
+    maxPerpNotionalUsd: z.number().min(500).max(200000).optional(),
+    defaultMarginUsd: z.number().min(25).max(5000).optional(),
+    takeProfitRoePct: z.number().min(0.01).max(1.5).optional(),
+    stopLossRoePct: z.number().min(0.01).max(0.8).optional(),
+    trailingActivationRoePct: z.number().min(0.005).max(0.8).optional(),
+    trailingDeltaPct: z.number().min(0.0005).max(0.05).optional(),
+    hedgeRatio: z.number().min(0).max(1).optional(),
+  });
+
+  app.post('/api/perp/order', (req, res) => {
+    const parsed = perpOrderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid perpetual order payload' });
+      return;
+    }
+    const pos = engine.openPerpPosition(parsed.data);
+    if (!pos) {
+      res.status(409).json({ ok: false, error: 'Unable to open perpetual position (margin/notional limit)' });
+      return;
+    }
+    broadcastState();
+    res.json({ ok: true, position: pos });
+  });
+
+  app.post('/api/perp/:id/close', (req, res) => {
+    const closed = engine.closePerpPosition(req.params.id, 'Dashboard Perp Manual Close');
+    if (!closed) {
+      res.status(404).json({ ok: false, error: 'Perpetual position not found' });
+      return;
+    }
+    broadcastState();
+    res.json({ ok: true, position: closed });
+  });
+
+  app.post('/api/perp/flatten', (_req, res) => {
+    const count = engine.flattenPerpPositions('Dashboard Perp Flatten All');
+    broadcastState();
+    res.json({ ok: true, closedCount: count });
+  });
+
+  app.patch('/api/perp/config', (req, res) => {
+    const parsed = perpConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid perpetual desk configuration' });
+      return;
+    }
+    const cfg = engine.updatePerpConfig(parsed.data);
+    broadcastState();
+    res.json({ ok: true, perpConfig: cfg });
+  });
+
+  // --- AI Learning Engine (Cold Plane — Never Blocks HFT Hot Loop) ---
+
+  const learningConfigSchema = z.object({
+    provider: z.enum(['openrouter', 'gemini']).optional(),
+    openRouterModel: z
+      .string()
+      .min(3)
+      .max(120)
+      .regex(/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._:-]+$/)
+      .optional(),
+    autoLearnEveryNTrades: z.number().min(0).max(100).optional(),
+    autoApplyGuardrails: z.boolean().optional(),
+    autoApplyReworks: z.boolean().optional(),
+  });
+
+  const guardrailToggleSchema = z.object({
+    enabled: z.boolean(),
+  });
+
+  const dynamicStrategyPatchSchema = z.object({
+    enabled: z.boolean().optional(),
+    shadowOnly: z.boolean().optional(),
+  });
+
+  const journalNoteSchema = z.object({
+    note: z.string().max(280),
+  });
+
+  app.patch('/api/learning/config', (req, res) => {
+    const parsed = learningConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid AI learning configuration or OpenRouter model slug' });
+      return;
+    }
+    const config = engine.learning.updateConfig(parsed.data);
+    broadcastState();
+    res.json({ ok: true, config });
+  });
+
+  app.post('/api/learning/run', async (_req, res) => {
+    const result = await engine.learning.runCycle('manual');
+    broadcastState();
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/learning/clusters/:id/promote', (req, res) => {
+    const rule = engine.learning.promoteClusterToGuardrail(req.params.id);
+    if (!rule) {
+      res.status(404).json({ ok: false, error: 'Mistake cluster not found' });
+      return;
+    }
+    broadcastState();
+    res.json({ ok: true, guardrail: rule });
+  });
+
+  app.patch('/api/learning/guardrails/:id', (req, res) => {
+    const parsed = guardrailToggleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid guardrail payload' });
+      return;
+    }
+    const updated = engine.learning.toggleGuardrail(req.params.id, parsed.data.enabled);
+    if (!updated) {
+      res.status(404).json({ ok: false, error: 'Guardrail rule not found' });
+      return;
+    }
+    broadcastState();
+    res.json({ ok: true, guardrail: updated });
+  });
+
+  app.delete('/api/learning/guardrails/:id', (req, res) => {
+    const ok = engine.learning.deleteGuardrail(req.params.id);
+    if (!ok) {
+      res.status(404).json({ ok: false, error: 'Guardrail rule not found' });
+      return;
+    }
+    broadcastState();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/learning/proposals/:id/apply', (req, res) => {
+    const proposal = engine.learning.applyProposal(req.params.id);
+    if (!proposal) {
+      res.status(404).json({ ok: false, error: 'Strategy rework proposal not found' });
+      return;
+    }
+    broadcastState();
+    res.json({ ok: true, proposal });
+  });
+
+  app.post('/api/learning/proposals/:id/rollback', (req, res) => {
+    const proposal = engine.learning.rollbackProposal(req.params.id);
+    if (!proposal) {
+      res.status(404).json({ ok: false, error: 'Unable to rollback proposal' });
+      return;
+    }
+    broadcastState();
+    res.json({ ok: true, proposal });
+  });
+
+  app.post('/api/learning/proposals/:id/dismiss', (req, res) => {
+    const proposal = engine.learning.dismissProposal(req.params.id);
+    if (!proposal) {
+      res.status(404).json({ ok: false, error: 'Proposal not found' });
+      return;
+    }
+    broadcastState();
+    res.json({ ok: true, proposal });
+  });
+
+  app.patch('/api/learning/strategies/:id', (req, res) => {
+    const parsed = dynamicStrategyPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid AI strategy update payload' });
+      return;
+    }
+    const strategy = engine.learning.updateDynamicStrategy(req.params.id, parsed.data);
+    if (!strategy) {
+      res.status(404).json({ ok: false, error: 'AI strategy not found' });
+      return;
+    }
+    broadcastState();
+    res.json({ ok: true, strategy });
+  });
+
+  app.delete('/api/learning/strategies/:id', (req, res) => {
+    const ok = engine.learning.deleteDynamicStrategy(req.params.id);
+    if (!ok) {
+      res.status(404).json({ ok: false, error: 'AI strategy not found' });
+      return;
+    }
+    broadcastState();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/learning/journal/:id/note', (req, res) => {
+    const parsed = journalNoteSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'Invalid journal note (max 280 chars)' });
+      return;
+    }
+    const entry = engine.learning.addOperatorNote(req.params.id, parsed.data.note);
+    if (!entry) {
+      res.status(404).json({ ok: false, error: 'Journal entry not found' });
+      return;
+    }
+    broadcastState();
+    res.json({ ok: true, entry });
   });
 
   app.get('/api/export/config', (_req, res) => {

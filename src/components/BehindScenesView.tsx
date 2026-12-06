@@ -8,6 +8,14 @@ interface BehindScenesViewProps {
   onInjectCatalyst: (headline: string, sentiment: 'bullish' | 'bearish') => Promise<void>;
 }
 
+function safeNum(v: number | null | undefined, fallback = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function safeFmt(v: number | null | undefined, digits: number, fallback = '—'): string {
+  return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : fallback;
+}
+
 export function BehindScenesView({
   snapshot,
   onInspectTrace,
@@ -34,8 +42,8 @@ export function BehindScenesView({
 
   const maxDepth = Math.max(
     1,
-    ...(selectedMarket?.bids.map((b) => b.size) ?? [1]),
-    ...(selectedMarket?.asks.map((a) => a.size) ?? [1]),
+    ...(selectedMarket?.bids.map((b) => safeNum(b.size, 1)) ?? [1]),
+    ...(selectedMarket?.asks.map((a) => safeNum(a.size, 1)) ?? [1]),
   );
 
   const submitCatalyst = async (e: React.FormEvent) => {
@@ -78,7 +86,9 @@ export function BehindScenesView({
           <div>
             <span className="text-[#64748B] mr-1.5">USDC.e</span>
             <span className="text-[#F1F5F9]">
-              {snapshot.clob.usdcBalance !== null ? `$${snapshot.clob.usdcBalance.toFixed(2)}` : '—'}
+              {typeof snapshot.clob.usdcBalance === 'number' && Number.isFinite(snapshot.clob.usdcBalance)
+                ? `$${snapshot.clob.usdcBalance.toFixed(2)}`
+                : '—'}
             </span>
           </div>
           <span className="text-[#1E2530]" aria-hidden="true">|</span>
@@ -151,17 +161,17 @@ export function BehindScenesView({
                       </span>
                     </td>
                     <td className="py-2.5 px-3 text-right tabular text-[#F1F5F9]">
-                      {f.lastPrice !== null
+                      {typeof f.lastPrice === 'number' && Number.isFinite(f.lastPrice)
                         ? f.id === 'polymarket_gamma'
                           ? `${f.lastPrice} markets`
                           : `$${f.lastPrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
                         : '—'}
                     </td>
                     <td className="py-2.5 px-3 text-right tabular text-[#22D3EE]">
-                      {f.latencyMs.toFixed(1)} ms
+                      {safeFmt(f.latencyMs, 1, '0.0')} ms
                     </td>
                     <td className="py-2.5 px-5 text-right tabular text-[#94A3B8]">
-                      {f.ticksPerSec.toFixed(1)} /s
+                      {safeFmt(f.ticksPerSec, 1, '0.0')} /s
                     </td>
                   </tr>
                 ))}
@@ -174,35 +184,37 @@ export function BehindScenesView({
             <div className="px-4 py-3">
               <div className="text-[11px] text-[#64748B]">EMA Fast / Slow</div>
               <div className="text-xs font-medium tabular text-[#F1F5F9] mt-0.5">
-                ${snapshot.btc.emaFast.toFixed(1)} / ${snapshot.btc.emaSlow.toFixed(1)}
+                ${safeFmt(snapshot.btc.emaFast, 1)} / ${safeFmt(snapshot.btc.emaSlow, 1)}
               </div>
             </div>
             <div className="px-4 py-3">
               <div className="text-[11px] text-[#64748B]">Wilder RSI-14</div>
               <div
                 className={`text-xs font-medium tabular mt-0.5 ${
-                  snapshot.btc.indicators.rsi14 > 68
+                  safeNum(snapshot.btc.indicators.rsi14, 50) > 68
                     ? 'text-[#EF4444]'
-                    : snapshot.btc.indicators.rsi14 < 32
+                    : safeNum(snapshot.btc.indicators.rsi14, 50) < 32
                       ? 'text-[#10B981]'
                       : 'text-[#F1F5F9]'
                 }`}
               >
-                {snapshot.btc.indicators.rsi14.toFixed(1)}
+                {safeFmt(snapshot.btc.indicators.rsi14, 1, '50.0')}
               </div>
             </div>
             <div className="px-4 py-3">
               <div className="text-[11px] text-[#64748B]">MACD Hist · BB %B</div>
               <div className="text-xs font-medium tabular text-[#22D3EE] mt-0.5">
-                {snapshot.btc.indicators.macdHist >= 0 ? '+' : ''}
-                {snapshot.btc.indicators.macdHist.toFixed(2)} ·{' '}
-                {(snapshot.btc.indicators.bbPercentB * 100).toFixed(0)}%
+                {safeNum(snapshot.btc.indicators.macdHist) >= 0 ? '+' : ''}
+                {safeFmt(snapshot.btc.indicators.macdHist, 2, '0.00')} ·{' '}
+                {safeFmt(safeNum(snapshot.btc.indicators.bbPercentB, 0.5) * 100, 0, '50')}%
               </div>
             </div>
             <div className="px-4 py-3">
               <div className="text-[11px] text-[#64748B]">NATR · Supertrend</div>
               <div className="text-xs font-medium tabular mt-0.5">
-                <span className="text-[#94A3B8]">{snapshot.btc.indicators.natrPct.toFixed(3)}%</span>{' '}
+                <span className="text-[#94A3B8]">
+                  {safeFmt(snapshot.btc.indicators.natrPct, 3, '0.000')}%
+                </span>{' '}
                 <span
                   className={
                     snapshot.btc.indicators.supertrendDir > 0
@@ -245,37 +257,39 @@ export function BehindScenesView({
                   <div className="text-[10px] text-[#64748B]">OFI Score</div>
                   <div
                     className={`mt-0.5 font-medium ${
-                      selectedMarket.ofiScore >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'
+                      safeNum(selectedMarket.ofiScore) >= 0 ? 'text-[#10B981]' : 'text-[#EF4444]'
                     }`}
                   >
-                    {selectedMarket.ofiScore >= 0 ? '+' : ''}
-                    {(selectedMarket.ofiScore * 100).toFixed(0)}%
+                    {safeNum(selectedMarket.ofiScore) >= 0 ? '+' : ''}
+                    {safeFmt(safeNum(selectedMarket.ofiScore) * 100, 0, '0')}%
                   </div>
                 </div>
                 <div className="p-2.5">
                   <div className="text-[10px] text-[#64748B]">VPIN Toxicity</div>
                   <div
                     className={`mt-0.5 font-medium ${
-                      selectedMarket.toxicityScore > 0.65 ? 'text-[#EF4444]' : 'text-[#F1F5F9]'
+                      safeNum(selectedMarket.toxicityScore) > 0.65 ? 'text-[#EF4444]' : 'text-[#F1F5F9]'
                     }`}
                   >
-                    {(selectedMarket.toxicityScore * 100).toFixed(0)}%
+                    {safeFmt(safeNum(selectedMarket.toxicityScore) * 100, 0, '0')}%
                   </div>
                 </div>
                 <div className="p-2.5">
                   <div className="text-[10px] text-[#64748B]">Spread</div>
                   <div className="mt-0.5 font-medium text-[#22D3EE]">
-                    {selectedMarket.spreadBps} bps
+                    {safeNum(selectedMarket.spreadBps, 0)} bps
                   </div>
                 </div>
                 <div className="p-2.5">
                   <div className="text-[10px] text-[#64748B]">YES+NO Ask</div>
                   <div
                     className={`mt-0.5 font-medium ${
-                      selectedMarket.paritySumAsk < 0.997 ? 'text-[#10B981]' : 'text-[#94A3B8]'
+                      safeNum(selectedMarket.paritySumAsk, 1) < 0.997
+                        ? 'text-[#10B981]'
+                        : 'text-[#94A3B8]'
                     }`}
                   >
-                    ${selectedMarket.paritySumAsk.toFixed(4)}
+                    ${safeFmt(selectedMarket.paritySumAsk, 4, '—')}
                   </div>
                 </div>
               </div>
@@ -292,10 +306,16 @@ export function BehindScenesView({
                       <div key={idx} className="relative flex justify-between px-1.5 py-0.5">
                         <div
                           className="absolute inset-y-0 left-0 bg-[#10B981]/12 pointer-events-none"
-                          style={{ width: `${Math.min(100, (lvl.size / maxDepth) * 100)}%` }}
+                          style={{
+                            width: `${Math.min(100, (safeNum(lvl.size, 0) / maxDepth) * 100)}%`,
+                          }}
                         />
-                        <span className="relative text-[#10B981]">${lvl.price.toFixed(3)}</span>
-                        <span className="relative text-[#94A3B8]">{lvl.size.toLocaleString()}</span>
+                        <span className="relative text-[#10B981]">
+                          ${safeFmt(lvl.price, 3)}
+                        </span>
+                        <span className="relative text-[#94A3B8]">
+                          {safeNum(lvl.size, 0).toLocaleString()}
+                        </span>
                       </div>
                     ))}
                   </div>
@@ -311,10 +331,16 @@ export function BehindScenesView({
                       <div key={idx} className="relative flex justify-between px-1.5 py-0.5">
                         <div
                           className="absolute inset-y-0 right-0 bg-[#EF4444]/12 pointer-events-none"
-                          style={{ width: `${Math.min(100, (lvl.size / maxDepth) * 100)}%` }}
+                          style={{
+                            width: `${Math.min(100, (safeNum(lvl.size, 0) / maxDepth) * 100)}%`,
+                          }}
                         />
-                        <span className="relative text-[#EF4444]">${lvl.price.toFixed(3)}</span>
-                        <span className="relative text-[#94A3B8]">{lvl.size.toLocaleString()}</span>
+                        <span className="relative text-[#EF4444]">
+                          ${safeFmt(lvl.price, 3)}
+                        </span>
+                        <span className="relative text-[#94A3B8]">
+                          {safeNum(lvl.size, 0).toLocaleString()}
+                        </span>
                       </div>
                     ))}
                   </div>
@@ -390,7 +416,7 @@ export function BehindScenesView({
                       <span className="text-[#94A3B8]">{c.source}</span>
                     </div>
                     <span className="tabular text-[#64748B]">
-                      Impact {(c.impactScore * 100).toFixed(0)}% ·{' '}
+                      Impact {safeFmt(safeNum(c.impactScore) * 100, 0, '0')}% ·{' '}
                       {new Date(c.timestamp).toLocaleTimeString([], { hour12: false })}
                     </span>
                   </div>

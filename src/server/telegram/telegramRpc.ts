@@ -10,6 +10,11 @@ const TELEGRAM_API_BASE = 'https://api.telegram.org';
 const MAX_LOG = 90;
 
 const STRATEGY_ALIASES: Record<string, StrategyId> = {
+  apex: 'apex_crypto_scalper',
+  apex_crypto_scalper: 'apex_crypto_scalper',
+  perp: 'perp_polymarket_hedge',
+  hedge: 'perp_polymarket_hedge',
+  perp_polymarket_hedge: 'perp_polymarket_hedge',
   btc: 'btc_latency_scalp',
   scalp: 'btc_latency_scalp',
   btc_latency_scalp: 'btc_latency_scalp',
@@ -515,8 +520,10 @@ export class TelegramRpcService {
             return `${s.enabled ? '[ON ]' : '[OFF]'} ${s.shortName.padEnd(13)} (${s.origin}) · Edge>=${(s.minEdgePct * 100).toFixed(1)}% · Open:${m.activeExecutors}`;
           }),
         ].join('\n');
-        // Interactive 2-row inline toggle deck for all 8 strategies
+        // Interactive inline toggle deck for all 10 strategies
         const aliasMap: Record<StrategyId, string> = {
+          apex_crypto_scalper: 'apex',
+          perp_polymarket_hedge: 'perp',
           btc_latency_scalp: 'btc',
           clob_market_maker: 'pmm',
           yes_no_parity_arb: 'xemm',
@@ -531,14 +538,19 @@ export class TelegramRpcService {
           command: `/toggle ${aliasMap[s.id]}`,
           tone: s.enabled ? 'positive' : 'default',
         }));
-        inlineKeyboard = [buttons.slice(0, 3), buttons.slice(3, 6), buttons.slice(6, 8)];
+        inlineKeyboard = [
+          buttons.slice(0, 2),
+          buttons.slice(2, 5),
+          buttons.slice(5, 8),
+          buttons.slice(8, 10),
+        ];
         break;
       }
 
       case '/toggle': {
         const key = STRATEGY_ALIASES[arg.toLowerCase()];
         if (!key) {
-          reply = 'Usage: /toggle <btc|pmm|xemm|ofi|news|macd|supertrend|grid>';
+          reply = 'Usage: /toggle <apex|perp|btc|pmm|xemm|ofi|news|macd|supertrend|grid>';
           inlineKeyboard = [[{ label: 'Open Strategy Toggle Deck', command: '/strategies', tone: 'accent' }]];
           break;
         }
@@ -781,8 +793,161 @@ export class TelegramRpcService {
         break;
       }
 
+      case '/apex': {
+        const a = snap.apex;
+        const factorLines = a.factors.map(
+          (f) =>
+            `  ${f.label.padEnd(23, ' ')} ${f.score >= 0 ? '+' : ''}${String(f.score).padStart(3, ' ')}  (${f.reading})`,
+        );
+        reply = [
+          `APEX 6-FACTOR CRYPTO SCALPER (FLAGSHIP)`,
+          `Composite Score: ${a.compositeScore >= 0 ? '+' : ''}${a.compositeScore}/100 · Bias: ${a.bias} (${a.confidencePct}% conf)`,
+          `Regime: ${a.regime} · Actionable: ${a.actionable ? 'YES' : 'WAIT'} · Target: +${a.expectedMoveBps} bps · Lev: ${a.suggestedLeverage}x`,
+          ...factorLines,
+        ].join('\n');
+        inlineKeyboard = [
+          [
+            { label: 'Refresh /apex', command: '/apex', tone: 'accent' },
+            { label: 'Perp Desk (/perp)', command: '/perp', tone: 'default' },
+            { label: 'Long BTC-PERP', command: '/perplong BTC 8 250', tone: 'positive' },
+          ],
+          [
+            { label: 'Short BTC-PERP', command: '/perpshort BTC 8 250', tone: 'danger' },
+            { label: 'Strategies (10)', command: '/strategies', tone: 'default' },
+          ],
+        ];
+        break;
+      }
+
+      case '/perp': {
+        const ps = snap.perpSummary;
+        const mktLines = snap.perpMarkets.map(
+          (m) =>
+            `  ${m.symbol} $${m.markPrice.toFixed(2)} · Basis ${m.basisBps >= 0 ? '+' : ''}${m.basisBps.toFixed(1)}bp · Fund ${m.fundingAprPct.toFixed(1)}% APR`,
+        );
+        const posLines =
+          snap.perpPositions.length === 0
+            ? ['  No open perpetual positions.']
+            : snap.perpPositions.map(
+                (p) =>
+                  `  ${p.id.slice(0, 10)} | ${p.side} ${p.symbol} ${p.leverage}x | $${p.notionalUsd} | ${p.unrealizedPnlUsd >= 0 ? '+' : ''}$${p.unrealizedPnlUsd.toFixed(2)} (${p.unrealizedRoePct >= 0 ? '+' : ''}${p.unrealizedRoePct.toFixed(1)}%)`,
+              );
+        reply = [
+          `PERPETUALS + POLYMARKET DELTA DESK`,
+          `Auto Scalp: ${snap.perpConfig.autoScalpEnabled ? 'ON' : 'OFF'} · Poly Delta-Hedge: ${snap.perpConfig.autoDeltaHedgeEnabled ? 'ON' : 'OFF'} (${Math.round(snap.perpConfig.hedgeRatio * 100)}%)`,
+          `Perp P&L: ${ps.perpRealizedPnlUsd >= 0 ? '+' : ''}$${ps.perpRealizedPnlUsd.toFixed(2)} realized · ${ps.perpUnrealizedPnlUsd >= 0 ? '+' : ''}$${ps.perpUnrealizedPnlUsd.toFixed(2)} open`,
+          `Net BTC Delta: ${ps.netBtcDeltaUsd >= 0 ? '+' : ''}$${ps.netBtcDeltaUsd} (Poly ${ps.polymarketBtcDeltaUsd >= 0 ? '+' : ''}$${ps.polymarketBtcDeltaUsd} | Perp ${ps.perpBtcDeltaUsd >= 0 ? '+' : ''}$${ps.perpBtcDeltaUsd})`,
+          'Perp Marks:',
+          ...mktLines,
+          `Open Positions (${snap.perpPositions.length}):`,
+          ...posLines,
+        ].join('\n');
+        inlineKeyboard = [
+          [
+            { label: 'Long BTC 8x ($250)', command: '/perplong BTC 8 250', tone: 'positive' },
+            { label: 'Short BTC 8x ($250)', command: '/perpshort BTC 8 250', tone: 'danger' },
+          ],
+          [
+            { label: 'Apex 6-Factor', command: '/apex', tone: 'accent' },
+            { label: 'Close All Perps', command: '/perpclose all', tone: 'warning' },
+          ],
+        ];
+        break;
+      }
+
+      case '/perplong':
+      case '/perpshort': {
+        const side = cmd === '/perplong' ? 'LONG' : 'SHORT';
+        const tokens = arg.toUpperCase().split(/\s+/).filter(Boolean);
+        const rawSym = tokens[0] ?? 'BTC';
+        const symbol =
+          rawSym.startsWith('ETH')
+            ? 'ETH-PERP'
+            : rawSym.startsWith('SOL')
+              ? 'SOL-PERP'
+              : 'BTC-PERP';
+        const lev = Number(tokens[1]) > 0 ? Number(tokens[1]) : snap.perpConfig.defaultLeverage;
+        const margin = Number(tokens[2]) >= 25 ? Number(tokens[2]) : snap.perpConfig.defaultMarginUsd;
+        const opened = this.engine.openPerpPosition({
+          symbol,
+          side,
+          leverage: lev,
+          marginUsd: margin,
+          rationale: `Telegram RPC ${cmd} ${symbol} ${lev}x ($${margin} margin)`,
+        });
+        this.onMutation();
+        if (!opened) {
+          reply = `Could not open ${side} ${symbol} — check max perpetual notional limit.`;
+        } else {
+          reply = [
+            `OPENED PERP ${opened.side} ${opened.symbol} (${opened.leverage}x Isolated)`,
+            `ID: ${opened.id}`,
+            `Entry: $${opened.entryPrice.toFixed(2)} · Margin: $${opened.marginUsd} · Notional: $${opened.notionalUsd}`,
+            `TP: $${opened.takeProfitPrice.toFixed(2)} · SL: $${opened.stopLossPrice.toFixed(2)} · Liq: $${opened.liquidationPrice.toFixed(2)}`,
+          ].join('\n');
+          inlineKeyboard = [
+            [
+              { label: 'Close This Perp', command: `/perpclose ${opened.id}`, tone: 'danger' },
+              { label: 'Perp Desk (/perp)', command: '/perp', tone: 'accent' },
+            ],
+          ];
+        }
+        break;
+      }
+
+      case '/perpclose': {
+        if (!arg || arg.toLowerCase() === 'all') {
+          const count = this.engine.flattenPerpPositions('Telegram /perpclose all');
+          this.onMutation();
+          reply = `Closed ${count} open perpetual position(s).`;
+        } else {
+          const closed = this.engine.closePerpPosition(arg.trim(), 'Telegram /perpclose');
+          this.onMutation();
+          reply = closed
+            ? `Closed ${closed.side} ${closed.symbol} (${closed.id}) · Realized ${(closed.realizedPnlUsd ?? 0) >= 0 ? '+' : ''}$${(closed.realizedPnlUsd ?? 0).toFixed(2)}.`
+            : `Perpetual position "${arg}" not found. Send /perp to see active IDs.`;
+        }
+        inlineKeyboard = [[{ label: 'Perp Desk (/perp)', command: '/perp', tone: 'accent' }]];
+        break;
+      }
+
+      case '/learn': {
+        const ls = snap.learning;
+        if (arg.trim().toLowerCase() === 'run') {
+          void this.engine.learning.runCycle('telegram').then(() => {
+            this.onMutation();
+          });
+          reply = [
+            `AI LEARNING CYCLE TRIGGERED (Async Cold Plane · 0µs Hot-Loop Impact)`,
+            `Provider: ${ls.config.provider.toUpperCase()} · Model: ${ls.config.provider === 'openrouter' ? ls.config.openRouterModel : ls.config.geminiModel}`,
+            `Analyzing ${ls.journal.length} journaled trade(s) & ${ls.mistakeClusters.length} loss cluster(s)...`,
+            `Results will appear in AI Learning tab and push an alert upon completion.`,
+          ].join('\n');
+        } else {
+          const latest = ls.reports[0];
+          const activeGuardrails = ls.guardrails.filter((g) => g.enabled);
+          reply = [
+            `AI LEARNING & MISTAKE MEMORY (Cold Plane)`,
+            `Provider: ${ls.config.provider.toUpperCase()} (${ls.config.provider === 'openrouter' ? ls.config.openRouterModel : ls.config.geminiModel})`,
+            `Journaled Trades: ${ls.journal.length} · Loss Clusters: ${ls.mistakeClusters.length}`,
+            `Active Mistake Guardrails: ${activeGuardrails.length} (${activeGuardrails.reduce((s, g) => s + g.hitsBlocked, 0)} trades vetoed)`,
+            `AI Strategies: ${ls.dynamicStrategies.length} · Pending Reworks: ${ls.proposals.filter((p) => p.status === 'PENDING').length}`,
+            latest
+              ? `Latest Report: ${latest.headline}`
+              : `No AI post-mortem run yet. Tap "Run AI Analysis" or send /learn run.`,
+          ].join('\n');
+        }
+        inlineKeyboard = [
+          [
+            { label: 'Run AI Analysis (/learn run)', command: '/learn run', tone: 'accent' },
+            { label: 'Refresh Status (/learn)', command: '/learn', tone: 'default' },
+          ],
+        ];
+        break;
+      }
+
       case '/version': {
-        reply = `PolyPulse HFT Engine · Hybrid Hummingbot V2 + Freqtrade Core · 8 Modular Controllers · Uptime ${e.uptimeSec}s`;
+        reply = `PolyPulse HFT Engine · Apex Quant + Perpetuals + AI Learning Lab + Hummingbot V2 + Freqtrade · 10 Controllers · Uptime ${e.uptimeSec}s`;
         break;
       }
 
@@ -898,7 +1063,13 @@ export class TelegramRpcService {
   private async registerBotCommands(): Promise<void> {
     if (!this.botToken) return;
     const commands = [
-      { command: 'status', description: 'Open positions, BTC spot & hot-loop latency' },
+      { command: 'apex', description: 'Flagship Apex 6-Factor Crypto Scalper score & regime' },
+      { command: 'learn', description: 'AI Learning post-mortem, mistake guardrails & /learn run' },
+      { command: 'perp', description: 'Perpetuals desk: BTC/ETH/SOL marks, funding, delta & positions' },
+      { command: 'perplong', description: 'Open isolated perp long (e.g. /perplong BTC 8 250)' },
+      { command: 'perpshort', description: 'Open isolated perp short (e.g. /perpshort BTC 8 250)' },
+      { command: 'perpclose', description: 'Close perp position by ID or /perpclose all' },
+      { command: 'status', description: 'Open Polymarket positions, BTC spot & hot-loop latency' },
       { command: 'profit', description: 'Session realized & unrealized P&L summary' },
       { command: 'performance', description: 'Win/loss & P&L ranked by strategy' },
       { command: 'stats', description: 'Win rate, profit factor, expectancy & best trade' },
@@ -906,7 +1077,7 @@ export class TelegramRpcService {
       { command: 'balance', description: 'Equity, cash, exposure & drawdown' },
       { command: 'count', description: 'Active executor slots vs max exposure cap' },
       { command: 'trades', description: 'Recent closed trades ledger' },
-      { command: 'strategies', description: 'Interactive toggle deck for all 8 strategies' },
+      { command: 'strategies', description: 'Interactive toggle deck for all 10 strategies' },
       { command: 'indicators', description: 'Live RSI-14, MACD, Bollinger %B, NATR & Supertrend' },
       { command: 'whitelist', description: 'Active Polymarket markets, odds & spreads' },
       { command: 'clob', description: 'Polymarket CLOB L2 auth, USDC.e balance & geo check' },

@@ -1,6 +1,8 @@
 export type EngineMode = 'paper' | 'stop_entry' | 'halted';
 
 export type StrategyId =
+  | 'apex_crypto_scalper'
+  | 'perp_polymarket_hedge'
   | 'btc_latency_scalp'
   | 'clob_market_maker'
   | 'yes_no_parity_arb'
@@ -23,6 +25,8 @@ export interface StrategyControllerConfig {
   name: string;
   shortName: string;
   category:
+    | 'Flagship Scalper'
+    | 'Perpetual + Binary'
     | 'Directional HFT'
     | 'Market Making'
     | 'Arbitrage'
@@ -31,6 +35,8 @@ export interface StrategyControllerConfig {
     | 'Freqtrade Confluence'
     | 'Hummingbot Grid';
   origin:
+    | 'Apex Quant Engine'
+    | 'Perp + Polymarket'
     | 'Upgraded Repo'
     | 'Hummingbot V2'
     | 'Freqtrade Core'
@@ -64,7 +70,13 @@ export interface StrategyMetrics {
   lastSignalTs: number | null;
 }
 
-export type FeedId = 'binance' | 'coinbase' | 'bybit' | 'polymarket_gamma' | 'polymarket_clob';
+export type FeedId =
+  | 'binance'
+  | 'coinbase'
+  | 'bybit'
+  | 'binance_perp'
+  | 'polymarket_gamma'
+  | 'polymarket_clob';
 
 export interface FeedSourceStatus {
   id: FeedId;
@@ -339,6 +351,311 @@ export interface EngineRuntimeState {
   startedAt: number;
 }
 
+export type PerpSymbol = 'BTC-PERP' | 'ETH-PERP' | 'SOL-PERP';
+
+export interface PerpMarketSnapshot {
+  symbol: PerpSymbol;
+  markPrice: number;
+  indexPrice: number;
+  basisBps: number;
+  fundingRatePct: number;       // 8h funding rate in % (e.g. 0.01 = 0.01%)
+  fundingAprPct: number;        // Annualized funding APR in %
+  nextFundingTs: number;
+  cvd10sUsd: number;            // 10s rolling aggressive taker net delta ($)
+  cvd30sUsd: number;            // 30s rolling aggressive taker net delta ($)
+  takerBuyRatio: number;        // 0..1 share of aggressive buy volume
+  liqLongUsd30s: number;
+  liqShortUsd30s: number;
+  lastUpdateTs: number;
+}
+
+export interface PerpLiquidationEvent {
+  id: string;
+  timestamp: number;
+  symbol: PerpSymbol;
+  side: 'LONG_LIQ' | 'SHORT_LIQ';
+  price: number;
+  notionalUsd: number;
+}
+
+export interface PerpPositionRecord {
+  id: string;
+  symbol: PerpSymbol;
+  side: 'LONG' | 'SHORT';
+  source: 'APEX_AUTO' | 'POLY_HEDGE' | 'MANUAL_OPERATOR';
+  linkedMarketId?: string;
+  leverage: number;
+  marginUsd: number;
+  notionalUsd: number;
+  qty: number;
+  entryPrice: number;
+  markPrice: number;
+  liquidationPrice: number;
+  takeProfitPrice: number;
+  stopLossPrice: number;
+  trailingStopPrice: number | null;
+  peakPrice: number;
+  unrealizedPnlUsd: number;
+  unrealizedRoePct: number;
+  fundingPaidUsd: number;
+  realizedPnlUsd: number | null;
+  status: 'OPEN' | 'TRAILING' | 'CLOSED';
+  openedAt: number;
+  closedAt: number | null;
+  closeReason: string | null;
+  rationale: string;
+}
+
+export interface PerpDeskConfig {
+  autoScalpEnabled: boolean;
+  autoDeltaHedgeEnabled: boolean;
+  defaultLeverage: number;          // 1..25x
+  maxPerpNotionalUsd: number;
+  defaultMarginUsd: number;
+  takeProfitRoePct: number;         // e.g. 0.08 = +8% ROE
+  stopLossRoePct: number;           // e.g. 0.04 = -4% ROE
+  trailingActivationRoePct: number; // e.g. 0.035 = +3.5% ROE
+  trailingDeltaPct: number;         // underlying move % trail
+  hedgeRatio: number;               // 0..1 Polymarket delta hedge ratio
+}
+
+export type ApexRegime =
+  | 'TREND_EXPANSION'
+  | 'LIQ_CASCADE'
+  | 'SQUEEZE_BREAKOUT'
+  | 'MEAN_REVERT'
+  | 'CHOP_SKIP';
+
+export interface ApexFactorScore {
+  id: string;
+  label: string;
+  score: number;      // -100 to +100
+  weight: number;     // 0..1
+  reading: string;
+}
+
+export interface ApexSignalState {
+  compositeScore: number;   // -100 (strong short) to +100 (strong long)
+  confidencePct: number;    // 0..100
+  regime: ApexRegime;
+  bias: 'LONG' | 'SHORT' | 'NEUTRAL';
+  actionable: boolean;
+  suggestedLeverage: number;
+  expectedMoveBps: number;
+  summary: string;
+  factors: ApexFactorScore[];
+  updatedAt: number;
+}
+
+export interface PerpAccountSummary {
+  perpMarginUsedUsd: number;
+  perpTotalNotionalUsd: number;
+  perpUnrealizedPnlUsd: number;
+  perpRealizedPnlUsd: number;
+  perpFundingNetUsd: number;
+  netBtcDeltaUsd: number;       // Combined Polymarket BTC equivalent delta + BTC-PERP notional
+  polymarketBtcDeltaUsd: number;
+  perpBtcDeltaUsd: number;
+  openCount: number;
+  closedCount: number;
+  winRatePct: number;
+}
+
+// --- AI Self-Learning, OpenRouter & Mistake-Memory Types (Cold Plane -> Atomic Hot Plane) ---
+
+export type AiProviderId = 'openrouter' | 'gemini';
+
+export type GuardrailMetricKey =
+  | 'toxicityScore'
+  | 'spreadBps'
+  | 'absVelocity'
+  | 'absOfi'
+  | 'secondsRemaining'
+  | 'apexComposite'
+  | 'apexAbsScore'
+  | 'perpBasisBps'
+  | 'cvd10sUsd'
+  | 'rsi14'
+  | 'bbPercentB'
+  | 'bbWidthBps'
+  | 'feedSpreadBps';
+
+export interface LearningConfig {
+  provider: AiProviderId;
+  openRouterModel: string;
+  geminiModel: string;
+  autoLearnEveryNTrades: number;   // 0 = manual only, else trigger async cycle every N closed trades
+  autoApplyGuardrails: boolean;    // automatically enable newly synthesized high-confidence guardrails
+  autoApplyReworks: boolean;       // automatically apply parameter reworks with positive counterfactual replay
+}
+
+export interface TradeJournalEntry {
+  id: string;
+  timestamp: number;
+  venue: 'polymarket' | 'perp';
+  strategyId: StrategyId | 'ai_dynamic';
+  strategyName: string;
+  marketLabel: string;
+  side: string;
+  entryPrice: number;
+  exitPrice: number;
+  sizeUsd: number;
+  pnlUsd: number;
+  pnlPct: number;
+  holdSec: number;
+  closeReason: string;
+  outcomeTag:
+    | 'WIN'
+    | 'STOP_LOSS'
+    | 'TIME_DECAY'
+    | 'TOXIC_ADVERSE'
+    | 'SPREAD_DRAG'
+    | 'WHIPSAW';
+  entrySnapshot: {
+    btcSpot: number;
+    velocityPerSec: number;
+    ofiScore: number;
+    spreadBps: number;
+    toxicityScore: number;
+    apexScore: number;
+    apexRegime: ApexRegime;
+    perpBasisBps: number;
+    cvd10sUsd: number;
+    rsi14: number;
+    bbPercentB: number;
+    bbWidthBps: number;
+    secondsRemaining: number;
+    feedSpreadBps: number;
+  };
+  operatorNote: string;
+}
+
+export interface MistakeCluster {
+  id: string;
+  label: string;
+  strategyName: string;
+  outcomeTag: TradeJournalEntry['outcomeTag'];
+  lossCount: number;
+  totalLossUsd: number;
+  avgToxicity: number;
+  avgSpreadBps: number;
+  avgHoldSec: number;
+  dominantRegime: ApexRegime;
+  suggestedMetric: GuardrailMetricKey;
+  suggestedOp: '>' | '<';
+  suggestedThreshold: number;
+}
+
+export interface MistakeGuardrailRule {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  source: 'AI_LEARNED' | 'AUTO_CLUSTER' | 'OPERATOR';
+  strategyScope: StrategyId | '*';
+  metric: GuardrailMetricKey;
+  op: '>' | '<';
+  threshold: number;
+  hitsBlocked: number;
+  replayLossesAvoided: number;
+  replayWinsBlocked: number;
+  estimatedPnlImpactUsd: number;
+  createdAt: number;
+}
+
+export interface StrategyReworkPatch {
+  minEdgePct?: number;
+  cooldownSec?: number;
+  maxSpreadBps?: number;
+  kellyMultiplier?: number;
+  maxAllocationUsd?: number;
+  tripleBarrier?: Partial<TripleBarrierConfig>;
+}
+
+export interface StrategyReworkProposal {
+  id: string;
+  strategyId: StrategyId;
+  strategyName: string;
+  rationale: string;
+  evidenceCount: number;
+  estimatedPnlDeltaUsd: number;
+  patch: StrategyReworkPatch;
+  previousConfig?: StrategyReworkPatch;
+  status: 'PENDING' | 'APPLIED' | 'ROLLED_BACK' | 'DISMISSED';
+  createdAt: number;
+  appliedAt: number | null;
+}
+
+export interface DynamicStrategyRuleCondition {
+  metric: GuardrailMetricKey;
+  op: '>' | '<';
+  threshold: number;
+}
+
+export interface AiDynamicStrategy {
+  id: string;
+  name: string;
+  thesis: string;
+  enabled: boolean;
+  shadowOnly: boolean;
+  sideLogic: 'BUY_YES' | 'BUY_NO' | 'FOLLOW_APEX';
+  rules: DynamicStrategyRuleCondition[];
+  minEdgePct: number;
+  maxAllocationUsd: number;
+  cooldownSec: number;
+  tripleBarrier: TripleBarrierConfig;
+  stats: {
+    signalsFired: number;
+    shadowOpen: number;
+    shadowWins: number;
+    shadowLosses: number;
+    shadowPnlUsd: number;
+    liveTrades: number;
+    livePnlUsd: number;
+  };
+  createdAt: number;
+}
+
+export interface LearningCycleReport {
+  id: string;
+  timestamp: number;
+  trigger: 'manual' | 'auto' | 'telegram';
+  provider: AiProviderId;
+  model: string;
+  latencyMs: number;
+  tradesAnalyzed: number;
+  tracesAnalyzed: number;
+  headline: string;
+  rootCauseAnalysis: string;
+  mistakePatterns: string[];
+  guardrailsCreated: number;
+  proposalsCreated: number;
+  strategiesCreated: number;
+  rawSummary: string;
+}
+
+export interface LearningSystemState {
+  config: LearningConfig;
+  status: {
+    openRouterConfigured: boolean;
+    geminiConfigured: boolean;
+    running: boolean;
+    lastRunAt: number | null;
+    lastError: string | null;
+    hotLoopBlockingUs: number;
+    guardrailEvalUs: number;
+    totalCyclesRun: number;
+    tradesSinceLastCycle: number;
+  };
+  availableOpenRouterModels: Array<{ id: string; label: string; tier: string }>;
+  journal: TradeJournalEntry[];
+  mistakeClusters: MistakeCluster[];
+  guardrails: MistakeGuardrailRule[];
+  proposals: StrategyReworkProposal[];
+  dynamicStrategies: AiDynamicStrategy[];
+  reports: LearningCycleReport[];
+}
+
 export interface EngineSnapshot {
   engine: EngineRuntimeState;
   btc: AggregatedBtcState;
@@ -356,4 +673,12 @@ export interface EngineSnapshot {
   clob: PolymarketClobStatus;
   catalysts: NewsCatalystEvent[];
   equityCurve: EquityPoint[];
+  apex: ApexSignalState;
+  perpMarkets: PerpMarketSnapshot[];
+  perpLiquidations: PerpLiquidationEvent[];
+  perpPositions: PerpPositionRecord[];
+  perpClosedPositions: PerpPositionRecord[];
+  perpConfig: PerpDeskConfig;
+  perpSummary: PerpAccountSummary;
+  learning: LearningSystemState;
 }

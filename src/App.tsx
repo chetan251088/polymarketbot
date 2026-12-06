@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { AiLearningView } from './components/AiLearningView.tsx';
+import { ApexPerpsView } from './components/ApexPerpsView.tsx';
 import { BehindScenesView } from './components/BehindScenesView.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 import { ReasoningDrawer } from './components/ReasoningDrawer.tsx';
@@ -8,14 +10,23 @@ import { TelegramRpcView } from './components/TelegramRpcView.tsx';
 import { useEngineStream } from './hooks/useEngineStream.ts';
 import type { DecisionTrace, PositionExecutorRecord } from './shared/types.ts';
 
-type NavTab = 'overview' | 'strategies' | 'behind_scenes' | 'risk' | 'telegram';
+type NavTab =
+  | 'overview'
+  | 'apex_perps'
+  | 'ai_learning'
+  | 'strategies'
+  | 'behind_scenes'
+  | 'risk'
+  | 'telegram';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string }> = [
   { id: 'overview', label: 'Overview' },
+  { id: 'apex_perps', label: 'Apex & Perps' },
+  { id: 'ai_learning', label: 'AI Learning' },
   { id: 'strategies', label: 'Strategies' },
-  { id: 'behind_scenes', label: 'Behind the Scenes' },
+  { id: 'behind_scenes', label: 'Pipeline' },
   { id: 'risk', label: 'Risk & Locks' },
-  { id: 'telegram', label: 'Telegram RPC' },
+  { id: 'telegram', label: 'Telegram' },
 ];
 
 export default function App() {
@@ -32,6 +43,19 @@ export default function App() {
     sendTelegramCommand,
     updateTelegramPrefs,
     injectCatalyst,
+    openPerpOrder,
+    closePerpPosition,
+    flattenPerpPositions,
+    updatePerpConfig,
+    updateLearningConfig,
+    runAiLearningCycle,
+    promoteMistakeCluster,
+    toggleGuardrail,
+    deleteGuardrail,
+    actOnProposal,
+    updateDynamicStrategy,
+    deleteDynamicStrategy,
+    saveJournalNote,
   } = useEngineStream();
 
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
@@ -85,7 +109,7 @@ export default function App() {
           PolyPulse
         </button>
 
-        {/* Zone 2: 5 Concise Single-Line Navigation Links */}
+        {/* Zone 2: Concise Single-Line Navigation Links */}
         <nav
           aria-label="Primary workspace navigation"
           className="hidden md:flex items-center gap-6 text-xs font-medium"
@@ -173,6 +197,29 @@ export default function App() {
                 onForceExit={forceCloseExecutor}
                 onFlattenAll={flattenAll}
                 onInspectTrace={handleInspectTrace}
+              />
+            )}
+            {activeTab === 'apex_perps' && (
+              <ApexPerpsView
+                snapshot={snapshot}
+                onOpenPerp={openPerpOrder}
+                onClosePerp={closePerpPosition}
+                onFlattenPerps={flattenPerpPositions}
+                onUpdatePerpConfig={updatePerpConfig}
+              />
+            )}
+            {activeTab === 'ai_learning' && (
+              <AiLearningView
+                snapshot={snapshot}
+                onUpdateConfig={updateLearningConfig}
+                onRunCycle={runAiLearningCycle}
+                onPromoteCluster={promoteMistakeCluster}
+                onToggleGuardrail={toggleGuardrail}
+                onDeleteGuardrail={deleteGuardrail}
+                onActProposal={actOnProposal}
+                onUpdateDynamicStrategy={updateDynamicStrategy}
+                onDeleteDynamicStrategy={deleteDynamicStrategy}
+                onSaveJournalNote={saveJournalNote}
               />
             )}
             {activeTab === 'strategies' && (

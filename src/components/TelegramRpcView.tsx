@@ -18,15 +18,15 @@ type DeckCategory = 'monitor' | 'analytics' | 'execution' | 'controls';
 const FREQTRADE_KEYBOARDS: Record<DeckCategory, Array<Array<{ label: string; cmd: string; danger?: boolean }>>> = {
   monitor: [
     [
-      { label: '/status', cmd: '/status' },
+      { label: '/apex', cmd: '/apex' },
+      { label: '/perp', cmd: '/perp' },
       { label: '/status table', cmd: '/status table' },
-      { label: '/count', cmd: '/count' },
       { label: '/balance', cmd: '/balance' },
     ],
     [
       { label: '/indicators', cmd: '/indicators' },
       { label: '/whitelist', cmd: '/whitelist' },
-      { label: '/logs', cmd: '/logs' },
+      { label: '/clob', cmd: '/clob' },
       { label: '/why', cmd: '/why' },
     ],
   ],
@@ -46,13 +46,13 @@ const FREQTRADE_KEYBOARDS: Record<DeckCategory, Array<Array<{ label: string; cmd
   ],
   execution: [
     [
-      { label: '/strategies', cmd: '/strategies' },
+      { label: '/perplong BTC 8 250', cmd: '/perplong BTC 8 250' },
+      { label: '/perpshort BTC 8 250', cmd: '/perpshort BTC 8 250' },
+      { label: '/perpclose all', cmd: '/perpclose all', danger: true },
       { label: '/forceenter', cmd: '/forceenter' },
-      { label: '/forcelong 5m', cmd: '/forcelong 5m' },
-      { label: '/forceshort 5m', cmd: '/forceshort 5m' },
     ],
     [
-      { label: '/forceexit', cmd: '/forceexit' },
+      { label: '/strategies', cmd: '/strategies' },
       { label: '/forceexit all', cmd: '/forceexit all', danger: true },
       { label: '/locks', cmd: '/locks' },
       { label: '/unlock *', cmd: '/unlock *' },
@@ -66,9 +66,9 @@ const FREQTRADE_KEYBOARDS: Record<DeckCategory, Array<Array<{ label: string; cmd
       { label: '/reload_config', cmd: '/reload_config' },
     ],
     [
-      { label: '/toggle macd', cmd: '/toggle macd' },
+      { label: '/toggle apex', cmd: '/toggle apex' },
+      { label: '/toggle perp', cmd: '/toggle perp' },
       { label: '/toggle supertrend', cmd: '/toggle supertrend' },
-      { label: '/toggle grid', cmd: '/toggle grid' },
       { label: '/kill', cmd: '/kill', danger: true },
     ],
   ],

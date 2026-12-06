@@ -93,6 +93,8 @@ export class PriceAggregator {
   private sockets: Partial<Record<'binance' | 'coinbase' | 'bybit', WebSocket>> = {};
   private timers: NodeJS.Timeout[] = [];
   private running = false;
+  private hasReceivedLiveTick = false;
+  private startedAt = 0;
   private onTickCallbacks: Array<(state: AggregatedBtcState) => void> = [];
 
   private state: AggregatedBtcState = {
@@ -142,8 +144,8 @@ export class PriceAggregator {
       label: s.label,
       status: s.status,
       lastPrice: s.lastPrice,
-      latencyMs: Math.round(s.latencyMs * 10) / 10,
-      ticksPerSec: Math.round(s.ticksPerSec * 10) / 10,
+      latencyMs: Number.isFinite(s.latencyMs) ? Math.round(s.latencyMs * 10) / 10 : 0,
+      ticksPerSec: Number.isFinite(s.ticksPerSec) ? Math.round(s.ticksPerSec * 10) / 10 : 0,
       lastUpdateTs: s.lastUpdateTs,
       detail: s.detail,
     }));
@@ -152,6 +154,7 @@ export class PriceAggregator {
   public start(): void {
     if (this.running) return;
     this.running = true;
+    this.startedAt = Date.now();
 
     // Seed initial live price over HTTPS REST in parallel with WS connections
     void this.fetchRestAnchor();
@@ -181,15 +184,21 @@ export class PriceAggregator {
     }, 1000);
     this.timers.push(metricsTimer);
 
-    // Continuity ticker at 400ms strictly if all external exchange WS are blocked by network policy
+    // Continuity ticker at 450ms strictly if all external exchange WS are blocked by network policy
+    // Wait 4s after startup so live WS / REST feeds anchor first without any synthetic price jump.
     const fallbackTimer = setInterval(() => {
       const now = Date.now();
+      if (now - this.startedAt < 4000) return;
       const anyLive = Object.values(this.sources).some(
         (s) => s.status === 'live' && now - s.lastUpdateTs < 4000,
       );
       if (!anyLive) {
-        const base = this.state.medianPrice || 97420;
-        const meanRev = (this.referencePrice5m ? (this.referencePrice5m - base) * 0.002 : 0);
+        const base =
+          Number.isFinite(this.state.medianPrice) && this.state.medianPrice > 0
+            ? this.state.medianPrice
+            : 97420;
+        const meanRev =
+          this.referencePrice5m > 0 ? (this.referencePrice5m - base) * 0.002 : 0;
         const impulse = (Math.random() - 0.5) * 28 + Math.sin(now / 11000) * 6 + meanRev;
         const nextPrice = Math.max(1000, base + impulse);
         this.sources.binance.status = 'synthetic_fallback';
@@ -402,16 +411,45 @@ export class PriceAggregator {
     latencyMs: number,
     isFallback: boolean,
   ): void {
+    if (!Number.isFinite(price) || price <= 0) return;
+
+    // On first genuine live tick, discard any synthetic fallback seed so there is zero
+    // artificial price-jump velocity spike and 5m/15m Beat anchors snap to real spot.
+    if (!isFallback && !this.hasReceivedLiveTick) {
+      this.hasReceivedLiveTick = true;
+      for (const s of Object.values(this.sources)) {
+        if (s.status === 'synthetic_fallback') {
+          s.lastPrice = null;
+          s.lastUpdateTs = 0;
+        }
+      }
+      this.ringHead = 0;
+      this.ringCount = 0;
+      this.velHead = 0;
+      this.velCount = 0;
+      this.emaInitialized = false;
+      this.avgGain = 0;
+      this.avgLoss = 0;
+      this.referencePrice5m = price;
+      this.referencePrice15m = price;
+    }
+
     const src = this.sources[sourceId];
     src.lastPrice = price;
-    src.latencyMs = src.latencyMs === 0 ? latencyMs : src.latencyMs * 0.8 + latencyMs * 0.2;
+    const safeLat = Number.isFinite(latencyMs) && latencyMs >= 0 ? latencyMs : 12;
+    src.latencyMs = src.latencyMs === 0 ? safeLat : src.latencyMs * 0.8 + safeLat * 0.2;
     src.tickCountWindow += 1;
     src.lastUpdateTs = nowMs;
 
     // Collect fresh prices across all sources (< 15s old)
     const activePrices: number[] = [];
     for (const s of Object.values(this.sources)) {
-      if (s.lastPrice !== null && nowMs - s.lastUpdateTs < 15_000) {
+      if (
+        s.lastPrice !== null &&
+        Number.isFinite(s.lastPrice) &&
+        s.lastPrice > 0 &&
+        nowMs - s.lastUpdateTs < 15_000
+      ) {
         activePrices.push(s.lastPrice);
       }
     }
@@ -466,11 +504,11 @@ export class PriceAggregator {
     // Window reference anchors (Price to Beat aligned to 5m & 15m epochs)
     const bucket5m = Math.floor(nowSec / WINDOW_5M_SEC);
     const bucket15m = Math.floor(nowSec / WINDOW_15M_SEC);
-    if (bucket5m !== this.currentWindow5mBucket || this.referencePrice5m === 0) {
+    if (bucket5m !== this.currentWindow5mBucket || this.referencePrice5m <= 0) {
       this.currentWindow5mBucket = bucket5m;
       this.referencePrice5m = median;
     }
-    if (bucket15m !== this.currentWindow15mBucket || this.referencePrice15m === 0) {
+    if (bucket15m !== this.currentWindow15mBucket || this.referencePrice15m <= 0) {
       this.currentWindow15mBucket = bucket15m;
       this.referencePrice15m = median;
     }
@@ -483,7 +521,8 @@ export class PriceAggregator {
       const lookbackSteps = Math.min(this.ringCount - 1, 20);
       const prevIdx = (this.ringHead - 1 - lookbackSteps + RING_CAPACITY) % RING_CAPACITY;
       const dt = Math.max(0.25, nowSec - this.tsRing[prevIdx]);
-      velocity = (median - this.priceRing[prevIdx]) / dt;
+      const rawVel = (median - this.priceRing[prevIdx]) / dt;
+      velocity = Number.isFinite(rawVel) ? Math.max(-500, Math.min(500, rawVel)) : 0;
 
       // Realized tick volatility over last 30 ticks
       const volSteps = Math.min(this.ringCount - 1, 30);
@@ -505,7 +544,8 @@ export class PriceAggregator {
     this.velocityRing[this.velHead] = velocity;
     this.velHead = (this.velHead + 1) % 32;
     if (this.velCount < 32) this.velCount += 1;
-    const acceleration = velocity - prevVel;
+    const rawAccel = velocity - prevVel;
+    const acceleration = Number.isFinite(rawAccel) ? Math.max(-500, Math.min(500, rawAccel)) : 0;
 
     const emaDiff = this.emaFast - this.emaSlow;
     const direction: -1 | 0 | 1 =
@@ -574,30 +614,30 @@ export class PriceAggregator {
 
     this.state = {
       medianPrice: median,
-      emaFast: this.emaFast,
-      emaSlow: this.emaSlow,
+      emaFast: Number.isFinite(this.emaFast) ? this.emaFast : median,
+      emaSlow: Number.isFinite(this.emaSlow) ? this.emaSlow : median,
       velocityPerSec: velocity,
       acceleration,
       direction,
-      confidence,
-      feedSpreadBps: spreadBps,
+      confidence: Number.isFinite(confidence) ? confidence : 0.1,
+      feedSpreadBps: Number.isFinite(spreadBps) ? spreadBps : 0.4,
       sourcesActive: Object.values(this.sources).filter((s) => s.status === 'live').length,
       referencePrice5m: this.referencePrice5m,
       referencePrice15m: this.referencePrice15m,
       window5mRemainingSec: WINDOW_5M_SEC - (Math.floor(nowSec) % WINDOW_5M_SEC),
       window15mRemainingSec: WINDOW_15M_SEC - (Math.floor(nowSec) % WINDOW_15M_SEC),
-      volatilityBps: volBps,
+      volatilityBps: Number.isFinite(volBps) ? volBps : 14.5,
       ringBufferFill: this.ringCount,
       ringBufferCapacity: RING_CAPACITY,
       lastTickTs: nowMs,
       indicators: {
-        rsi14: Math.round(rsi14 * 10) / 10,
-        macdLine: Math.round(macdLine * 100) / 100,
-        macdSignal: Math.round(this.macdSignal * 100) / 100,
-        macdHist: Math.round(macdHist * 100) / 100,
-        bbPercentB: Math.round(bbPercentB * 1000) / 1000,
-        bbWidthBps: Math.round(bbWidthBps * 10) / 10,
-        natrPct: Math.round(natrPct * 1000) / 1000,
+        rsi14: Number.isFinite(rsi14) ? Math.round(rsi14 * 10) / 10 : 50,
+        macdLine: Number.isFinite(macdLine) ? Math.round(macdLine * 100) / 100 : 0,
+        macdSignal: Number.isFinite(this.macdSignal) ? Math.round(this.macdSignal * 100) / 100 : 0,
+        macdHist: Number.isFinite(macdHist) ? Math.round(macdHist * 100) / 100 : 0,
+        bbPercentB: Number.isFinite(bbPercentB) ? Math.round(bbPercentB * 1000) / 1000 : 0.5,
+        bbWidthBps: Number.isFinite(bbWidthBps) ? Math.round(bbWidthBps * 10) / 10 : 12,
+        natrPct: Number.isFinite(natrPct) ? Math.round(natrPct * 1000) / 1000 : 0.08,
         supertrendDir: this.supertrendDir,
       },
     };
