@@ -1,5 +1,7 @@
 import { AssetType, ClobClient, OrderType, Side } from '@polymarket/clob-client';
-import { Wallet } from 'ethers';
+import { createWalletClient, http } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
+import { polygon } from 'viem/chains';
 import type { PolymarketClobStatus } from '../../shared/types.ts';
 
 const CLOB_HOST = 'https://clob.polymarket.com';
@@ -12,7 +14,7 @@ function maskHexAddress(addr: string | null | undefined): string | null {
   return `${clean.slice(0, 6)}...${clean.slice(-4)}`;
 }
 
-function normalizePrivateKey(raw: string): string | null {
+function normalizePrivateKey(raw: string): `0x${string}` | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const noPrefix = trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
@@ -97,8 +99,13 @@ export class PolymarketClobAdapter {
     }
 
     try {
-      const signer = new Wallet(normalizedKey);
-      this.status.signerAddressMasked = maskHexAddress(signer.address);
+      const account = privateKeyToAccount(normalizedKey);
+      const signer = createWalletClient({
+        account,
+        chain: polygon,
+        transport: http('https://polygon-rpc.com'),
+      });
+      this.status.signerAddressMasked = maskHexAddress(account.address);
 
       // Step 1: Use provided L2 API credentials or derive from signer via L1 EIP-712 auth
       let creds =
