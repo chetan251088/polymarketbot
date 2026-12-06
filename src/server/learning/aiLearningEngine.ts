@@ -139,7 +139,7 @@ const aiResponseSchema = z.object({
         threshold: z.number().finite(),
       }),
     )
-    .max(4)
+    .max(8)
     .default([]),
   reworks: z
     .array(
@@ -164,7 +164,7 @@ const aiResponseSchema = z.object({
         }),
       }),
     )
-    .max(4)
+    .max(8)
     .default([]),
   newStrategies: z
     .array(
@@ -440,6 +440,7 @@ export class AiLearningEngine {
     this.proposals = saved.proposals.slice(0, MAX_PROPOSALS);
     this.dynamicStrategies = saved.dynamicStrategies.slice(0, MAX_DYNAMIC_STRATEGIES).map((s) => ({
       ...s,
+      maxAllocationUsd: Math.min(10, Number(s.maxAllocationUsd) || 10),
       tournamentStatus: s.tournamentStatus ?? (s.shadowOnly ? 'QUALIFYING' : 'PROMOTED_LIVE'),
       stats: {
         signalsFired: s.stats?.signalsFired ?? 0,
@@ -1590,7 +1591,7 @@ Return ONLY valid JSON:
           sideLogic: ns.sideLogic,
           rules: ns.rules as DynamicStrategyRuleCondition[],
           minEdgePct: ns.minEdgePct,
-          maxAllocationUsd: ns.maxAllocationUsd,
+          maxAllocationUsd: Math.min(10, Number(ns.maxAllocationUsd) || 10),
           cooldownSec: ns.cooldownSec,
           tripleBarrier: {
             takeProfitPct: ns.tripleBarrier.takeProfitPct,

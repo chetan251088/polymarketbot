@@ -100,7 +100,7 @@ export class MicroArbFlipEngine {
       this.config.maxFlipsPerWindow = Math.max(1, Math.min(12, Math.round(patch.maxFlipsPerWindow)));
     }
     if (typeof patch.maxSizeUsd === 'number') {
-      this.config.maxSizeUsd = Math.max(25, Math.min(2500, Math.round(patch.maxSizeUsd)));
+      this.config.maxSizeUsd = Math.max(5, Math.min(2500, Math.round(patch.maxSizeUsd)));
     }
     return { ...this.config };
   }
@@ -235,8 +235,9 @@ export class MicroArbFlipEngine {
 
       if (trigger && oppositeNetEdge >= 0.002) {
         this.lastFlipTs = now;
+        if (oppositeAsk < 0.05) return null; // Chetan rule: no lottery flips
         this.flipsThisWindow += 1;
-        const flipSize = Math.min(this.config.maxSizeUsd, Math.max(35, open5m.sizeUsd));
+        const flipSize = Math.min(this.config.maxSizeUsd, Math.max(5, open5m.sizeUsd));
         return {
           kind: 'DYNAMIC_FLIP',
           marketId: btc5m.id,
@@ -272,10 +273,11 @@ export class MicroArbFlipEngine {
         : btc.impulse250msUsd <= -3.5 || btc.impulse1sUsd <= -7;
 
       if (netEdge >= this.config.minMicroEdgePct && impulseAligned) {
+        if (askPrice < 0.05) return null; // Chetan rule: no lottery tickets — never buy sub-5c near-expiry coin
         this.lastEntryTs = now;
         const sizeUsd = Math.min(
           this.config.maxSizeUsd,
-          Math.max(40, Math.round(availableCashUsd * Math.min(0.06, netEdge * 1.4))),
+          Math.max(5, Math.round(availableCashUsd * Math.min(0.06, netEdge * 1.4))),
         );
         return {
           kind: 'MICRO_ENTRY',

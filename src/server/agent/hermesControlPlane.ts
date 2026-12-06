@@ -31,7 +31,7 @@ export const microArbConfigSchema = z.object({
   flipImpulseUsd: z.number().min(4).max(150).optional(),
   flipProbShiftPct: z.number().min(0.015).max(0.25).optional(),
   maxFlipsPerWindow: z.number().min(1).max(12).optional(),
-  maxSizeUsd: z.number().min(25).max(2500).optional(),
+  maxSizeUsd: z.number().min(5).max(2500).optional(),
 });
 
 const agentExecSchema = z.discriminatedUnion('action', [
@@ -44,12 +44,12 @@ const agentExecSchema = z.discriminatedUnion('action', [
   z.object({
     action: z.literal('enter_5m'),
     side: z.enum(['YES', 'NO']),
-    sizeUsd: z.number().min(25).max(2500).optional(),
+    sizeUsd: z.number().min(5).max(2500).optional(),
   }),
   z.object({
     action: z.literal('flip_5m'),
     targetSide: z.enum(['YES', 'NO']).optional(),
-    sizeUsd: z.number().min(25).max(2500).optional(),
+    sizeUsd: z.number().min(5).max(2500).optional(),
     reason: z.string().max(160).optional(),
   }),
   z.object({
@@ -84,7 +84,7 @@ const agentExecSchema = z.discriminatedUnion('action', [
     symbol: z.enum(['BTC-PERP', 'ETH-PERP', 'SOL-PERP']),
     side: z.enum(['LONG', 'SHORT']),
     leverage: z.number().min(1).max(25).optional(),
-    marginUsd: z.number().min(25).max(5000).optional(),
+    marginUsd: z.number().min(5).max(5000).optional(),
   }),
   z.object({
     action: z.literal('perp_close'),

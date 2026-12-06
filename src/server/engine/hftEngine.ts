@@ -258,8 +258,11 @@ export class PolyPulseEngine {
       if (status.executionMode === 'live' && typeof status.usdcBalance === 'number') {
         const prevStart = this.engine.startingEquityUsd;
         const liveWalletUsd = Math.max(0, Math.round(status.usdcBalance * 100) / 100);
+        const bootAnchorPending = !(this as any).clobBootSynced;
         const transitioningFromPaper =
-          prevStart === STARTING_EQUITY_USD || this.engine.peakEquityUsd > liveWalletUsd * 4;
+          bootAnchorPending ||
+          prevStart === STARTING_EQUITY_USD ||
+          this.engine.peakEquityUsd > liveWalletUsd * 4;
         this.engine.startingEquityUsd = liveWalletUsd;
         if (transitioningFromPaper) {
           this.engine.realizedPnlUsd = 0;
@@ -275,6 +278,7 @@ export class PolyPulseEngine {
           ];
         }
         this.recalculatePortfolio(Date.now());
+        (this as any).clobBootSynced = true;
       }
       return status;
     } finally {
@@ -496,7 +500,7 @@ export class PolyPulseEngine {
         gateResult.blockReason = aiGuard.detail;
       }
 
-      if (gateResult.allowed && sizing.approvedUsd >= 15) {
+      if (gateResult.allowed && sizing.approvedUsd >= 5) {
         metrics.signalsApproved += 1;
         this.lastStrategyTradeTs.set(key, now);
 

@@ -192,7 +192,7 @@ export class PerpExecutionEngine {
     autoDeltaHedgeEnabled: true,
     defaultLeverage: 8,
     maxPerpNotionalUsd: 18_000,
-    defaultMarginUsd: 250,
+    defaultMarginUsd: 5,
     takeProfitRoePct: 0.085,
     stopLossRoePct: 0.042,
     trailingActivationRoePct: 0.036,
@@ -209,7 +209,7 @@ export class PerpExecutionEngine {
     if (typeof patch.autoDeltaHedgeEnabled === 'boolean') this.config.autoDeltaHedgeEnabled = patch.autoDeltaHedgeEnabled;
     if (typeof patch.defaultLeverage === 'number') this.config.defaultLeverage = clamp(Math.round(patch.defaultLeverage), 1, 25);
     if (typeof patch.maxPerpNotionalUsd === 'number') this.config.maxPerpNotionalUsd = clamp(patch.maxPerpNotionalUsd, 500, 200_000);
-    if (typeof patch.defaultMarginUsd === 'number') this.config.defaultMarginUsd = clamp(patch.defaultMarginUsd, 25, 5000);
+    if (typeof patch.defaultMarginUsd === 'number') this.config.defaultMarginUsd = clamp(patch.defaultMarginUsd, 1, 10);
     if (typeof patch.takeProfitRoePct === 'number') this.config.takeProfitRoePct = clamp(patch.takeProfitRoePct, 0.01, 1.5);
     if (typeof patch.stopLossRoePct === 'number') this.config.stopLossRoePct = clamp(patch.stopLossRoePct, 0.01, 0.8);
     if (typeof patch.trailingActivationRoePct === 'number') this.config.trailingActivationRoePct = clamp(patch.trailingActivationRoePct, 0.005, 0.8);
@@ -242,7 +242,10 @@ export class PerpExecutionEngine {
     if (!Number.isFinite(market.markPrice) || market.markPrice <= 0) return null;
 
     const lev = clamp(Math.round(params.leverage ?? this.config.defaultLeverage), 1, 25);
-    const marginUsd = clamp(Math.round(params.marginUsd ?? this.config.defaultMarginUsd), 25, 5000);
+    // Chetan's $10-per-trade rule: never let notional exceed $10
+    let marginUsdRaw = Math.round(params.marginUsd ?? this.config.defaultMarginUsd);
+    if (marginUsdRaw * lev > 10) { marginUsdRaw = Math.max(1, Math.floor(10 / lev)); }
+    const marginUsd = Math.min(clamp(marginUsdRaw, 1, 10), Math.max(1, Math.floor(10 / lev)));
     const notionalUsd = Math.round(marginUsd * lev);
 
     const currentNotional = this.positions.reduce((s, p) => s + p.notionalUsd, 0);
