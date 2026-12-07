@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { GoogleGenAI } from '@google/genai';
 import { z } from 'zod';
 import type {
@@ -1042,7 +1043,7 @@ export class AiLearningEngine {
       }
 
       clusters.push({
-        id: `cl-${Buffer.from(key).toString('base64url').slice(0, 10)}`,
+        id: `cl-${crypto.createHash('sha256').update(key).digest('base64url').slice(0, 12)}`,
         label: `${outcomeTag.replace('_', ' ')} on ${items[0].strategyName}`,
         strategyName: items[0].strategyName,
         outcomeTag,
