@@ -1,13 +1,22 @@
+import os from 'os';
 import type {
   StrategyId,
   TelegramInlineButton,
   TelegramMessage,
+  TelegramNotificationScope,
   TelegramStatus,
 } from '../../shared/types.ts';
+import type { PersistedTelegramPrefs } from '../storage/persistenceStore.ts';
 import type { PolyPulseEngine } from '../engine/hftEngine.ts';
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
 const MAX_LOG = 90;
+
+function formatScopeLabel(scope: TelegramNotificationScope): string {
+  if (scope === 'LIVE_ONLY') return 'Live Only';
+  if (scope === 'PAPER_ONLY') return 'Paper Only';
+  return 'Both (Live + Paper)';
+}
 
 const STRATEGY_ALIASES: Record<string, StrategyId> = {
   apex: 'apex_crypto_scalper',
@@ -75,11 +84,16 @@ export class TelegramRpcService {
   private onMutation: () => void;
 
   private liveConnected = false;
+  private pollingEnabled = true;
+  private readonly isPreviewEnvironment: boolean;
+  private readonly instanceLabel: string;
+  private conflictWarning: string | null = null;
   private botUsername: string | null = null;
   private alertsEnabled = true;
   private alertOnEntry = true;
   private alertOnExit = true;
   private alertOnProtection = true;
+  private notificationScope: TelegramNotificationScope = 'BOTH';
   private messagesProcessed = 0;
 
   private log: TelegramMessage[] = [];
@@ -93,35 +107,78 @@ export class TelegramRpcService {
     this.botToken = (process.env.TELEGRAM_BOT_TOKEN ?? '').trim();
     this.allowedChatId = (process.env.TELEGRAM_CHAT_ID ?? '').trim();
 
+    const kService = (process.env.K_SERVICE ?? '').trim();
+    this.isPreviewEnvironment =
+      kService.startsWith('ais-dev-') || kService.startsWith('ais-pre-');
+    this.instanceLabel =
+      (process.env.TELEGRAM_INSTANCE_NAME ?? '').trim() ||
+      (this.isPreviewEnvironment ? 'AI Studio Preview' : os.hostname() || 'VPS');
+
+    const envPollFlag = (process.env.TELEGRAM_POLLING_ENABLED ?? '').trim().toLowerCase();
+    if (envPollFlag === 'true') {
+      this.pollingEnabled = true;
+    } else if (envPollFlag === 'false') {
+      this.pollingEnabled = false;
+    } else {
+      // Automatically pause live Telegram polling in AI Studio Preview so your deployed VPS receives all updates cleanly
+      this.pollingEnabled = !this.isPreviewEnvironment;
+    }
+
+    const defaultScope: TelegramNotificationScope =
+      (process.env.POLYMARKET_LIVE_TRADING ?? 'false').trim().toLowerCase() === 'true'
+        ? 'LIVE_ONLY'
+        : 'BOTH';
+    this.notificationScope = defaultScope;
+
+    const restored = engine.getRestoredTelegramPrefs();
+    if (restored) {
+      if (typeof restored.alertsEnabled === 'boolean') this.alertsEnabled = restored.alertsEnabled;
+      if (typeof restored.alertOnEntry === 'boolean') this.alertOnEntry = restored.alertOnEntry;
+      if (typeof restored.alertOnExit === 'boolean') this.alertOnExit = restored.alertOnExit;
+      if (typeof restored.alertOnProtection === 'boolean') {
+        this.alertOnProtection = restored.alertOnProtection;
+      }
+      if (
+        restored.notificationScope === 'LIVE_ONLY' ||
+        restored.notificationScope === 'PAPER_ONLY' ||
+        restored.notificationScope === 'BOTH'
+      ) {
+        this.notificationScope = restored.notificationScope;
+      }
+    }
+
     this.pushLog({
       direction: 'out',
       source: 'console',
       text:
         this.botToken && this.allowedChatId
-          ? 'PolyPulse Freqtrade-Grade Telegram RPC ready. Live Bot API credentials detected — authenticating long-polling & callback queries.'
-          : 'PolyPulse Interactive Telegram RPC ready. Use the inline action buttons below or tap any Freqtrade command from the Reply Keyboard deck. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in server Secrets to mirror live to Telegram.',
+          ? this.pollingEnabled
+            ? `PolyPulse Telegram RPC ready [${this.instanceLabel}]. Notification scope: ${formatScopeLabel(this.notificationScope)}. Authenticating live polling & callback queries.`
+            : `PolyPulse Telegram RPC ready [${this.instanceLabel}]. Live Telegram polling is PAUSED on Preview so your deployed VPS receives all commands & alerts without conflict. Toggle "Live Bot Polling" on the right only if you want this preview to listen.`
+          : 'PolyPulse Interactive Telegram RPC ready. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in server Secrets to connect live Telegram.',
       inlineKeyboard: [
         [
           { label: 'Status Table', command: '/status table', tone: 'accent' },
-          { label: 'Profit & Stats', command: '/stats', tone: 'default' },
-          { label: 'Strategies (8)', command: '/strategies', tone: 'default' },
+          { label: 'Notify Scope (/notify)', command: '/notify', tone: 'positive' },
+          { label: 'Max Order (/maxorder)', command: '/maxorder', tone: 'warning' },
         ],
         [
-          { label: 'Indicators', command: '/indicators', tone: 'default' },
-          { label: 'Force Entry', command: '/forceenter', tone: 'positive' },
-          { label: 'Active Locks', command: '/locks', tone: 'warning' },
+          { label: 'Strategies', command: '/strategies', tone: 'default' },
+          { label: 'Profit & Stats', command: '/stats', tone: 'default' },
+          { label: 'Active Locks', command: '/locks', tone: 'default' },
         ],
       ],
     });
   }
 
   public start(): void {
-    if (!this.botToken) return;
+    if (!this.botToken || !this.pollingEnabled) return;
     void this.verifyAndStartPolling();
   }
 
   public stop(): void {
     this.polling = false;
+    this.liveConnected = false;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
@@ -131,6 +188,10 @@ export class TelegramRpcService {
   public getStatus(): TelegramStatus {
     return {
       liveConnected: this.liveConnected,
+      pollingEnabled: this.pollingEnabled,
+      isPreviewEnvironment: this.isPreviewEnvironment,
+      instanceLabel: this.instanceLabel,
+      conflictWarning: this.conflictWarning,
       botUsername: this.botUsername,
       chatConfigured: Boolean(this.allowedChatId),
       maskedChatId: maskChatId(this.allowedChatId),
@@ -138,7 +199,18 @@ export class TelegramRpcService {
       alertOnEntry: this.alertOnEntry,
       alertOnExit: this.alertOnExit,
       alertOnProtection: this.alertOnProtection,
+      notificationScope: this.notificationScope,
       messagesProcessed: this.messagesProcessed,
+    };
+  }
+
+  public getPersistedPrefs(): PersistedTelegramPrefs {
+    return {
+      alertsEnabled: this.alertsEnabled,
+      alertOnEntry: this.alertOnEntry,
+      alertOnExit: this.alertOnExit,
+      alertOnProtection: this.alertOnProtection,
+      notificationScope: this.notificationScope,
     };
   }
 
@@ -151,23 +223,57 @@ export class TelegramRpcService {
     alertOnEntry?: boolean;
     alertOnExit?: boolean;
     alertOnProtection?: boolean;
+    notificationScope?: TelegramNotificationScope;
+    pollingEnabled?: boolean;
   }): TelegramStatus {
     if (typeof patch.alertsEnabled === 'boolean') this.alertsEnabled = patch.alertsEnabled;
     if (typeof patch.alertOnEntry === 'boolean') this.alertOnEntry = patch.alertOnEntry;
     if (typeof patch.alertOnExit === 'boolean') this.alertOnExit = patch.alertOnExit;
     if (typeof patch.alertOnProtection === 'boolean') this.alertOnProtection = patch.alertOnProtection;
+    if (
+      patch.notificationScope === 'LIVE_ONLY' ||
+      patch.notificationScope === 'PAPER_ONLY' ||
+      patch.notificationScope === 'BOTH'
+    ) {
+      this.notificationScope = patch.notificationScope;
+    }
+    if (typeof patch.pollingEnabled === 'boolean' && patch.pollingEnabled !== this.pollingEnabled) {
+      this.pollingEnabled = patch.pollingEnabled;
+      if (this.pollingEnabled) {
+        this.conflictWarning = null;
+        this.start();
+      } else {
+        this.stop();
+        this.conflictWarning = null;
+        this.pushLog({
+          direction: 'out',
+          source: 'console',
+          text: `Live Telegram polling PAUSED on [${this.instanceLabel}] so your VPS instance can listen exclusively.`,
+        });
+      }
+    }
+    this.engine.persistence.markDirty();
     return this.getStatus();
   }
 
   public dispatchAlert(
     kind: 'entry' | 'exit' | 'protection' | 'kill',
     text: string,
-    meta?: { executorId?: string; lockId?: string },
+    meta?: { executorId?: string; lockId?: string; sourceMode?: 'LIVE' | 'PAPER' | 'SYSTEM' },
   ): void {
     if (!this.alertsEnabled && kind !== 'kill') return;
     if (kind === 'entry' && !this.alertOnEntry) return;
     if (kind === 'exit' && !this.alertOnExit) return;
     if (kind === 'protection' && !this.alertOnProtection) return;
+
+    const resolvedSource: 'LIVE' | 'PAPER' | 'SYSTEM' =
+      meta?.sourceMode ??
+      (text.includes('[LIVE') ? 'LIVE' : text.includes('[PAPER') ? 'PAPER' : 'SYSTEM');
+
+    if (kind !== 'kill') {
+      if (resolvedSource === 'LIVE' && this.notificationScope === 'PAPER_ONLY') return;
+      if (resolvedSource === 'PAPER' && this.notificationScope === 'LIVE_ONLY') return;
+    }
 
     let inlineKeyboard: TelegramInlineButton[][] | undefined;
     if (kind === 'entry' && meta?.executorId) {
@@ -208,8 +314,9 @@ export class TelegramRpcService {
       inlineKeyboard,
     });
 
-    if (this.liveConnected && this.allowedChatId) {
-      void this.sendLiveTelegram(this.allowedChatId, text, inlineKeyboard);
+    if (this.pollingEnabled && this.liveConnected && this.allowedChatId) {
+      const taggedText = `[${this.instanceLabel}] ${text}`;
+      void this.sendLiveTelegram(this.allowedChatId, taggedText, inlineKeyboard);
     }
   }
 
@@ -247,9 +354,11 @@ export class TelegramRpcService {
     switch (cmd) {
       case '/help': {
         reply = [
-          'POLYPULSE · FREQTRADE-GRADE TELEGRAM RPC',
+          `POLYPULSE · TELEGRAM RPC [${this.instanceLabel}]`,
           'Monitoring & Analytics:',
           '  /status | /status table — Open PositionExecutors & live P&L',
+          '  /notify [live|paper|both] — Choose Live Only, Paper Only, or Both alerts',
+          '  /maxorder [usd] — View or set max USD order cap ($1–$500, e.g. /maxorder 15)',
           '  /count — Active slots vs max concurrent limit',
           '  /balance — Equity, available cash & exposure breakdown',
           '  /profit | /daily — Cumulative & rolling session P&L',
@@ -262,7 +371,7 @@ export class TelegramRpcService {
           '  /why [id] — Glass-box trade reasoning & risk gate trace',
           '  /logs — Recent engine decision & gate audit log',
           'Control & Manual Intervention:',
-          '  /strategies — Interactive toggle deck for all 8 controllers',
+          '  /strategies — Interactive toggle deck for all controllers',
           '  /toggle <btc|pmm|xemm|ofi|news|macd|supertrend|grid>',
           '  /forceenter | /forcelong [5m|15m] | /forceshort [5m|15m]',
           '  /forceexit [id|all] (alias /fx, /forcesell)',
@@ -272,14 +381,114 @@ export class TelegramRpcService {
         inlineKeyboard = [
           [
             { label: 'Status Table', command: '/status table', tone: 'accent' },
-            { label: 'Performance', command: '/performance', tone: 'default' },
-            { label: 'Stats', command: '/stats', tone: 'default' },
+            { label: `Notify: ${formatScopeLabel(this.notificationScope)}`, command: '/notify', tone: 'positive' },
+            { label: `Max Order: $${e.maxOrderUsd}`, command: '/maxorder', tone: 'warning' },
           ],
           [
             { label: 'Strategies Deck', command: '/strategies', tone: 'accent' },
             { label: 'Force Entry', command: '/forceenter', tone: 'positive' },
             { label: 'Show Config', command: '/show_config', tone: 'default' },
           ],
+        ];
+        break;
+      }
+
+      case '/maxorder':
+      case '/maxsize':
+      case '/cap': {
+        const cleaned = arg.replace(/[$,\s]/g, '');
+        let updateNote = '';
+        if (cleaned) {
+          const parsed = Number(cleaned);
+          if (!Number.isFinite(parsed) || parsed < 1 || parsed > 500) {
+            reply = [
+              `INVALID MAX ORDER VALUE: "${arg}"`,
+              `Please enter a dollar amount between $1 and $500 (for example: /maxorder 10 or /maxorder 25).`,
+              `Current Max Order Cap: $${this.engine.getMaxOrderUsd()}`,
+            ].join('\n');
+            inlineKeyboard = [
+              [
+                { label: '$5', command: '/maxorder 5', tone: 'default' },
+                { label: '$10', command: '/maxorder 10', tone: 'accent' },
+                { label: '$20', command: '/maxorder 20', tone: 'default' },
+              ],
+              [
+                { label: '$35', command: '/maxorder 35', tone: 'default' },
+                { label: '$50', command: '/maxorder 50', tone: 'warning' },
+                { label: '$100', command: '/maxorder 100', tone: 'danger' },
+              ],
+            ];
+            break;
+          }
+          const updatedCap = this.engine.setMaxOrderUsd(parsed);
+          this.onMutation();
+          updateNote = `Updated Max Order Cap to $${updatedCap} (saved to disk & synced to CLOB, Protections, BTC 5m/15m Micro-Arb & Perps).`;
+        }
+        const activeCap = this.engine.getMaxOrderUsd();
+        reply = [
+          `MAX ORDER VALUE CAP [${this.instanceLabel}]`,
+          `Active Max Order: $${activeCap} per trade (Range: $1 – $500)`,
+          `Hard -$5 Loss Switch: ACTIVE (immediately closes & flips any trade losing >= $5)`,
+          ...(updateNote ? [updateNote] : ['Tap a preset below or send /maxorder <amount> (e.g. /maxorder 15):']),
+        ].join('\n');
+        inlineKeyboard = [
+          [
+            { label: `${activeCap === 5 ? '✓ ' : ''}$5`, command: '/maxorder 5', tone: activeCap === 5 ? 'positive' : 'default' },
+            { label: `${activeCap === 10 ? '✓ ' : ''}$10`, command: '/maxorder 10', tone: activeCap === 10 ? 'positive' : 'accent' },
+            { label: `${activeCap === 15 ? '✓ ' : ''}$15`, command: '/maxorder 15', tone: activeCap === 15 ? 'positive' : 'default' },
+          ],
+          [
+            { label: `${activeCap === 25 ? '✓ ' : ''}$25`, command: '/maxorder 25', tone: activeCap === 25 ? 'positive' : 'default' },
+            { label: `${activeCap === 50 ? '✓ ' : ''}$50`, command: '/maxorder 50', tone: activeCap === 50 ? 'positive' : 'warning' },
+            { label: `${activeCap === 100 ? '✓ ' : ''}$100`, command: '/maxorder 100', tone: activeCap === 100 ? 'positive' : 'danger' },
+          ],
+          [
+            { label: 'Show Config', command: '/show_config', tone: 'default' },
+            { label: 'Status', command: '/status', tone: 'default' },
+          ],
+        ];
+        break;
+      }
+
+      case '/notify':
+      case '/alerts':
+      case '/notifications': {
+        const modeArg = arg.toLowerCase();
+        if (modeArg === 'live' || modeArg === 'live_only') {
+          this.updatePrefs({ notificationScope: 'LIVE_ONLY' });
+          this.onMutation();
+        } else if (modeArg === 'paper' || modeArg === 'paper_only') {
+          this.updatePrefs({ notificationScope: 'PAPER_ONLY' });
+          this.onMutation();
+        } else if (modeArg === 'both' || modeArg === 'all') {
+          this.updatePrefs({ notificationScope: 'BOTH' });
+          this.onMutation();
+        }
+        reply = [
+          `TELEGRAM NOTIFICATION FILTER [${this.instanceLabel}]`,
+          `Active Scope: ${formatScopeLabel(this.notificationScope)}`,
+          `Alerts Stream: ${this.alertsEnabled ? 'ON' : 'OFF'} (Entry: ${this.alertOnEntry ? 'ON' : 'OFF'} · Exit: ${this.alertOnExit ? 'ON' : 'OFF'})`,
+          'Tap an option below to choose which notifications this bot sends:',
+        ].join('\n');
+        inlineKeyboard = [
+          [
+            {
+              label: `${this.notificationScope === 'LIVE_ONLY' ? '✓ ' : ''}Live Only`,
+              command: '/notify live',
+              tone: this.notificationScope === 'LIVE_ONLY' ? 'positive' : 'default',
+            },
+            {
+              label: `${this.notificationScope === 'PAPER_ONLY' ? '✓ ' : ''}Paper Only`,
+              command: '/notify paper',
+              tone: this.notificationScope === 'PAPER_ONLY' ? 'warning' : 'default',
+            },
+            {
+              label: `${this.notificationScope === 'BOTH' ? '✓ ' : ''}Both`,
+              command: '/notify both',
+              tone: this.notificationScope === 'BOTH' ? 'accent' : 'default',
+            },
+          ],
+          [{ label: 'Back to Status', command: '/status', tone: 'default' }],
         ];
         break;
       }
@@ -306,7 +515,12 @@ export class TelegramRpcService {
                   const pnlStr = `${x.unrealizedPnlUsd >= 0 ? '+' : ''}$${x.unrealizedPnlUsd.toFixed(2)}`;
                   return `${x.id.slice(0, 11).padEnd(11)} ${x.side.padEnd(5)} $${String(x.sizeUsd).padEnd(5)} ${x.entryPrice.toFixed(3).padEnd(7)} ${x.markPrice.toFixed(3).padEnd(7)} ${pnlStr.padEnd(8)} ${x.status}`;
                 });
-          reply = [`STATE: ${stateStr} · BTC $${snap.btc.medianPrice.toFixed(2)}`, header, ...rows].join('\n');
+          reply = [
+            `INSTANCE: ${this.instanceLabel} · NOTIFY: ${formatScopeLabel(this.notificationScope)}`,
+            `STATE: ${stateStr} · BTC $${snap.btc.medianPrice.toFixed(2)}`,
+            header,
+            ...rows,
+          ].join('\n');
         } else {
           const openLines =
             snap.activeExecutors.length === 0
@@ -318,7 +532,8 @@ export class TelegramRpcService {
                   )
                   .join('\n');
           reply = [
-            `ENGINE: ${stateStr}`,
+            `INSTANCE: ${this.instanceLabel} · NOTIFY: ${formatScopeLabel(this.notificationScope)}`,
+            `ENGINE: ${stateStr} · MAX ORDER: $${e.maxOrderUsd}`,
             `BTC Consensus: $${snap.btc.medianPrice.toFixed(2)} (${snap.btc.velocityPerSec >= 0 ? '+' : ''}$${snap.btc.velocityPerSec.toFixed(1)}/s)`,
             `Equity: $${e.equityUsd.toFixed(2)} · Exposure: $${e.totalExposureUsd.toFixed(2)} / $${snap.protections.exposureCap.maxTotalExposureUsd}`,
             `Hot-Loop Latency: ${e.avgTickToTradeUs}µs avg / ${e.p99TickToTradeUs}µs p99`,
@@ -335,7 +550,8 @@ export class TelegramRpcService {
           ...execButtons,
           [
             { label: 'Refresh Status', command: isTable ? '/status table' : '/status', tone: 'default' },
-            { label: 'Count & Balance', command: '/count', tone: 'default' },
+            { label: 'Notify Scope', command: '/notify', tone: 'accent' },
+            { label: `Max $${e.maxOrderUsd}`, command: '/maxorder', tone: 'warning' },
             ...(snap.activeExecutors.length > 0
               ? [{ label: 'Flatten All', command: '/forceexit all', tone: 'danger' as const }]
               : [{ label: 'Force Entry', command: '/forceenter', tone: 'positive' as const }]),
@@ -612,7 +828,7 @@ export class TelegramRpcService {
         const marketId = arg.toLowerCase().includes('15')
           ? 'pm-btc-15m-updown'
           : 'pm-btc-5m-updown';
-        const exec = this.engine.forceEnter(side, marketId, 150);
+        const exec = this.engine.forceEnter(side, marketId, this.engine.getMaxOrderUsd());
         this.onMutation();
         if (!exec) {
           reply = 'Force entry failed — target market unavailable.';
@@ -750,6 +966,8 @@ export class TelegramRpcService {
         reply = [
           `ACTIVE RUNTIME CONFIGURATION (SANITIZED)`,
           `Mode:            ${e.mode.toUpperCase()} (Armed: ${e.armed ? 'YES' : 'NO'})`,
+          `Max Order Cap:   $${e.maxOrderUsd} per order (Hard -$5 Loss Side-Switch: ON)`,
+          `Notify Scope:    ${formatScopeLabel(this.notificationScope)} [${this.instanceLabel}]`,
           `Controllers On:  ${snap.strategies.filter((s) => s.enabled).length} / ${snap.strategies.length}`,
           `Exposure Cap:    $${p.exposureCap.maxTotalExposureUsd} total · ${p.exposureCap.maxConcurrentPositions} max slots`,
           `StoplossGuard:   ${p.stoplossGuard.enabled ? `${p.stoplossGuard.tradeLimit} SLs / ${p.stoplossGuard.lookbackSec}s -> ${p.stoplossGuard.stopDurationSec}s lock` : 'OFF'}`,
@@ -759,7 +977,8 @@ export class TelegramRpcService {
         ].join('\n');
         inlineKeyboard = [
           [
-            { label: 'Reload Config', command: '/reload_config', tone: 'accent' },
+            { label: `Max Order ($${e.maxOrderUsd})`, command: '/maxorder', tone: 'warning' },
+            { label: 'Notify Scope', command: '/notify', tone: 'accent' },
             { label: 'Strategies Deck', command: '/strategies', tone: 'default' },
           ],
         ];
@@ -1101,12 +1320,14 @@ export class TelegramRpcService {
   private async registerBotCommands(): Promise<void> {
     if (!this.botToken) return;
     const commands = [
+      { command: 'maxorder', description: 'View or set max USD order cap (e.g. /maxorder 15)' },
+      { command: 'notify', description: 'Choose alerts: Live Only, Paper Only, or Both' },
       { command: 'apex', description: 'Flagship Apex 6-Factor Crypto Scalper score & regime' },
       { command: 'learn', description: 'AI Learning post-mortem, mistake guardrails & /learn run' },
       { command: 'router', description: 'Maker-First Post-Only fill rate, slippage, rebates & L2 WS' },
       { command: 'perp', description: 'Perpetuals desk: BTC/ETH/SOL marks, funding, delta & positions' },
-      { command: 'perplong', description: 'Open isolated perp long (e.g. /perplong BTC 8 250)' },
-      { command: 'perpshort', description: 'Open isolated perp short (e.g. /perpshort BTC 8 250)' },
+      { command: 'perplong', description: 'Open isolated perp long (capped by /maxorder)' },
+      { command: 'perpshort', description: 'Open isolated perp short (capped by /maxorder)' },
       { command: 'perpclose', description: 'Close perp position by ID or /perpclose all' },
       { command: 'status', description: 'Open Polymarket positions, BTC spot & hot-loop latency' },
       { command: 'profit', description: 'Session realized & unrealized P&L summary' },
@@ -1116,14 +1337,14 @@ export class TelegramRpcService {
       { command: 'balance', description: 'Equity, cash, exposure & drawdown' },
       { command: 'count', description: 'Active executor slots vs max exposure cap' },
       { command: 'trades', description: 'Recent closed trades ledger' },
-      { command: 'strategies', description: 'Interactive toggle deck for all 10 strategies' },
+      { command: 'strategies', description: 'Interactive toggle deck for all strategies' },
       { command: 'indicators', description: 'Live RSI-14, MACD, Bollinger %B, NATR & Supertrend' },
       { command: 'whitelist', description: 'Active Polymarket markets, odds & spreads' },
       { command: 'clob', description: 'Polymarket CLOB L2 auth, USDC.e balance & geo check' },
       { command: 'why', description: 'Glass-box trade reasoning & risk gate trace' },
       { command: 'forceenter', description: 'Interactive Force Entry picker (YES/NO 5m & 15m)' },
-      { command: 'forcelong', description: 'Force open YES position (e.g. /forcelong 5m)' },
-      { command: 'forceshort', description: 'Force open NO position (e.g. /forceshort 5m)' },
+      { command: 'forcelong', description: 'Force open YES position (capped by /maxorder)' },
+      { command: 'forceshort', description: 'Force open NO position (capped by /maxorder)' },
       { command: 'forceexit', description: 'Interactive picker to force-exit open positions' },
       { command: 'locks', description: 'View & unlock active Freqtrade protection locks' },
       { command: 'unlock', description: 'Release lock by ID or * for all locks' },
@@ -1156,13 +1377,19 @@ export class TelegramRpcService {
   }
 
   private async pollLoop(): Promise<void> {
-    if (!this.polling) return;
+    if (!this.polling || !this.pollingEnabled) return;
+    let nextDelayMs = 1500;
     try {
       const res = await fetch(
         `${TELEGRAM_API_BASE}/bot${this.botToken}/getUpdates?offset=${this.lastUpdateId + 1}&timeout=15`,
         { signal: AbortSignal.timeout(20_000) },
       );
-      if (res.ok) {
+      if (res.status === 409) {
+        this.conflictWarning =
+          'Another instance is polling this Telegram bot token (HTTP 409 Conflict). Pause Telegram polling on preview or duplicate hosts.';
+        nextDelayMs = 10_000;
+      } else if (res.ok) {
+        this.conflictWarning = null;
         const data = (await res.json()) as {
           ok?: boolean;
           result?: Array<{
@@ -1203,10 +1430,10 @@ export class TelegramRpcService {
       // Transient polling error — retry cleanly
     }
 
-    if (this.polling) {
+    if (this.polling && this.pollingEnabled) {
       this.pollTimer = setTimeout(() => {
         void this.pollLoop();
-      }, 1500);
+      }, nextDelayMs);
     }
   }
 

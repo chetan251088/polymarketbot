@@ -7,6 +7,7 @@ import type {
   ProtectionRulesConfig,
   StrategyControllerConfig,
   StrategyId,
+  TelegramNotificationScope,
 } from '../shared/types.ts';
 
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting';
@@ -163,6 +164,8 @@ export function useEngineStream() {
       alertOnEntry?: boolean;
       alertOnExit?: boolean;
       alertOnProtection?: boolean;
+      notificationScope?: TelegramNotificationScope;
+      pollingEnabled?: boolean;
     }) => {
       const res = await fetch('/api/telegram/prefs', {
         method: 'PATCH',

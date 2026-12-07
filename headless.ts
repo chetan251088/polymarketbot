@@ -43,6 +43,7 @@ async function startHeadlessDaemon(): Promise<void> {
     engine.setTelegramProviders(
       () => telegramRpc.getStatus(),
       () => telegramRpc.getLog(),
+      () => telegramRpc.getPersistedPrefs(),
     );
   }
 

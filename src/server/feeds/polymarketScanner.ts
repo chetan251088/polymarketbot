@@ -106,6 +106,12 @@ export class PolymarketScanner {
     return this.markets.get(id);
   }
 
+  public hasLiveClobBook(marketId: string): boolean {
+    const m = this.markets.get(marketId);
+    if (!m) return false;
+    return /^\d{10,}$/.test(m.yesTokenId) && Boolean(this.clobWs.getLiveBook(m.yesTokenId));
+  }
+
   public getCatalysts(): NewsCatalystEvent[] {
     return this.catalysts.slice(0, 20);
   }
@@ -381,24 +387,11 @@ export class PolymarketScanner {
         continue;
       }
 
-      const prevMid = Number.isFinite(m.yesMid) ? m.yesMid : 0.5;
-      const prevOfi = Number.isFinite(m.ofiScore) ? m.ofiScore : 0;
-      const drift = (Math.random() - 0.5) * 0.0025;
-      m.yesMid = Math.round(clamp(prevMid + drift, 0.04, 0.96) * 1000) / 1000;
-      const hs = 0.006;
-      const parityDip = Math.random() < 0.025 ? 0.014 : 0;
-      m.yesBid = Math.round(clamp(m.yesMid - hs, 0.02, 0.97) * 1000) / 1000;
-      m.yesAsk = Math.round(clamp(m.yesMid + hs - parityDip * 0.5, 0.03, 0.98) * 1000) / 1000;
-      m.noBid = Math.round(clamp(1 - m.yesMid - hs, 0.02, 0.97) * 1000) / 1000;
-      m.noAsk = Math.round(clamp(1 - m.yesMid + hs - parityDip * 0.5, 0.03, 0.98) * 1000) / 1000;
-      m.noMid = Math.round((1 - m.yesMid) * 1000) / 1000;
-      m.paritySumAsk = Math.round((m.yesAsk + m.noAsk) * 10000) / 10000;
-      m.spreadBps = Math.round(((m.yesAsk - m.yesBid) / Math.max(0.05, m.yesMid)) * 10_000);
-      m.modelUpProb = clamp(m.yesMid + (Math.random() - 0.5) * 0.022, 0.04, 0.96);
-      m.ofiScore = Math.round(clamp(prevOfi * 0.8 + (Math.random() - 0.5) * 0.3, -0.9, 0.9) * 1000) / 1000;
-      m.toxicityScore = Math.round(clamp(0.12 + Math.abs(m.ofiScore) * 0.4, 0.05, 0.85) * 1000) / 1000;
-      m.bids = this.buildOrderBook(m.yesBid, 'bid', 2200, m.ofiScore);
-      m.asks = this.buildOrderBook(m.yesAsk, 'ask', 2200, m.ofiScore);
+      // Without a live CLOB L2 WebSocket book, preserve real Gamma quotes with zero synthetic drift
+      // so strategies never hallucinate fake parity dips or random-walk edge on live markets.
+      m.modelUpProb = m.yesMid;
+      m.ofiScore = 0;
+      m.toxicityScore = 0.12;
     }
   }
 
@@ -591,10 +584,10 @@ export class PolymarketScanner {
         added += 1;
       }
 
-      // Subscribe live Polymarket CLOB L2 WebSocket to all discovered token IDs
+      // Subscribe live Polymarket CLOB L2 WebSocket to all discovered numeric token IDs
       const liveTokenIds: string[] = [];
       for (const m of this.markets.values()) {
-        if (m.yesTokenId.length >= 16) liveTokenIds.push(m.yesTokenId);
+        if (/^\d{10,}$/.test(m.yesTokenId)) liveTokenIds.push(m.yesTokenId);
       }
       if (liveTokenIds.length > 0) {
         this.clobWs.syncAssetIds(liveTokenIds);

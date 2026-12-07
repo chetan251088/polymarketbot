@@ -11,8 +11,17 @@ import type {
   SmartOrderRouterConfig,
   StrategyControllerConfig,
   StrategyReworkProposal,
+  TelegramNotificationScope,
   TradeJournalEntry,
 } from '../../shared/types.ts';
+
+export interface PersistedTelegramPrefs {
+  alertsEnabled?: boolean;
+  alertOnEntry?: boolean;
+  alertOnExit?: boolean;
+  alertOnProtection?: boolean;
+  notificationScope?: TelegramNotificationScope;
+}
 
 export interface PersistedMemorySnapshot {
   version: 2;
@@ -20,6 +29,8 @@ export interface PersistedMemorySnapshot {
   learningConfig?: Partial<LearningConfig>;
   routerConfig?: Partial<SmartOrderRouterConfig>;
   microArbConfig?: Partial<MicroArbConfig>;
+  telegramPrefs?: PersistedTelegramPrefs;
+  maxOrderUsd?: number;
   strategies?: StrategyControllerConfig[];
   journal: TradeJournalEntry[];
   guardrails: MistakeGuardrailRule[];
@@ -70,6 +81,11 @@ export class PersistenceStore {
         learningConfig: parsed.learningConfig,
         routerConfig: parsed.routerConfig,
         microArbConfig: parsed.microArbConfig,
+        telegramPrefs: parsed.telegramPrefs,
+        maxOrderUsd:
+          typeof parsed.maxOrderUsd === 'number' && Number.isFinite(parsed.maxOrderUsd)
+            ? parsed.maxOrderUsd
+            : undefined,
         strategies: Array.isArray(parsed.strategies) ? parsed.strategies : undefined,
         journal: Array.isArray(parsed.journal) ? parsed.journal.slice(0, 500) : [],
         guardrails: Array.isArray(parsed.guardrails) ? parsed.guardrails.slice(0, 32) : [],

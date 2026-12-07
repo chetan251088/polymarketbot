@@ -186,6 +186,7 @@ export class PerpExecutionEngine {
   private lastHedgeCheckTs = 0;
   private lastLeadLagTs = 0;
   private lastFundingCarryTs = 0;
+  private hardMaxOrderUsd = 10;
 
   private config: PerpDeskConfig = {
     autoScalpEnabled: true,
@@ -200,6 +201,12 @@ export class PerpExecutionEngine {
     hedgeRatio: 0.55,
   };
 
+  public setHardMaxOrderUsd(usd: number): number {
+    this.hardMaxOrderUsd = Math.round(Math.max(1, Math.min(500, usd)) * 100) / 100;
+    this.config.defaultMarginUsd = Math.min(this.config.defaultMarginUsd, this.hardMaxOrderUsd);
+    return this.hardMaxOrderUsd;
+  }
+
   public getConfig(): PerpDeskConfig {
     return { ...this.config };
   }
@@ -208,8 +215,8 @@ export class PerpExecutionEngine {
     if (typeof patch.autoScalpEnabled === 'boolean') this.config.autoScalpEnabled = patch.autoScalpEnabled;
     if (typeof patch.autoDeltaHedgeEnabled === 'boolean') this.config.autoDeltaHedgeEnabled = patch.autoDeltaHedgeEnabled;
     if (typeof patch.defaultLeverage === 'number') this.config.defaultLeverage = clamp(Math.round(patch.defaultLeverage), 1, 25);
-    if (typeof patch.maxPerpNotionalUsd === 'number') this.config.maxPerpNotionalUsd = clamp(patch.maxPerpNotionalUsd, 500, 200_000);
-    if (typeof patch.defaultMarginUsd === 'number') this.config.defaultMarginUsd = clamp(patch.defaultMarginUsd, 1, 10);
+    if (typeof patch.maxPerpNotionalUsd === 'number') this.config.maxPerpNotionalUsd = clamp(patch.maxPerpNotionalUsd, 10, 200_000);
+    if (typeof patch.defaultMarginUsd === 'number') this.config.defaultMarginUsd = clamp(patch.defaultMarginUsd, 1, this.hardMaxOrderUsd);
     if (typeof patch.takeProfitRoePct === 'number') this.config.takeProfitRoePct = clamp(patch.takeProfitRoePct, 0.01, 1.5);
     if (typeof patch.stopLossRoePct === 'number') this.config.stopLossRoePct = clamp(patch.stopLossRoePct, 0.01, 0.8);
     if (typeof patch.trailingActivationRoePct === 'number') this.config.trailingActivationRoePct = clamp(patch.trailingActivationRoePct, 0.005, 0.8);
@@ -242,11 +249,14 @@ export class PerpExecutionEngine {
     if (!Number.isFinite(market.markPrice) || market.markPrice <= 0) return null;
 
     const lev = clamp(Math.round(params.leverage ?? this.config.defaultLeverage), 1, 25);
-    // Chetan's $10-per-trade rule: never let notional exceed $10
+    // Enforce configurable max order notional cap (default $10, adjustable via Telegram /maxorder)
+    const maxNotional = this.hardMaxOrderUsd;
     let marginUsdRaw = Math.round(params.marginUsd ?? this.config.defaultMarginUsd);
-    if (marginUsdRaw * lev > 10) { marginUsdRaw = Math.max(1, Math.floor(10 / lev)); }
-    const marginUsd = Math.min(clamp(marginUsdRaw, 1, 10), Math.max(1, Math.floor(10 / lev)));
-    const notionalUsd = Math.round(marginUsd * lev);
+    if (marginUsdRaw * lev > maxNotional) {
+      marginUsdRaw = Math.max(1, Math.floor(maxNotional / lev));
+    }
+    const marginUsd = Math.min(clamp(marginUsdRaw, 1, maxNotional), Math.max(1, Math.floor(maxNotional / lev)));
+    const notionalUsd = Math.min(maxNotional, Math.round(marginUsd * lev * 100) / 100);
 
     const currentNotional = this.positions.reduce((s, p) => s + p.notionalUsd, 0);
     if (currentNotional + notionalUsd > this.config.maxPerpNotionalUsd && source !== 'MANUAL_OPERATOR') {
@@ -377,7 +387,12 @@ export class PerpExecutionEngine {
     const marketBySym = new Map<PerpSymbol, PerpMarketSnapshot>();
     for (const m of perpMarkets) marketBySym.set(m.symbol, m);
 
-    const toClose: Array<{ id: string; reason: string; mark: number }> = [];
+    const toClose: Array<{
+      id: string;
+      reason: string;
+      mark: number;
+      switchSide?: boolean;
+    }> = [];
 
     for (const pos of this.positions) {
       const m = marketBySym.get(pos.symbol);
@@ -419,8 +434,9 @@ export class PerpExecutionEngine {
               : Math.min(pos.trailingStopPrice, trail);
       }
 
-      // Evaluate Liquidation, Take Profit, Trailing Stop, Stop Loss, and 5m Scalp Time Limit
+      // Evaluate Hard -$5 Loss Switch, Liquidation, Take Profit, Trailing Stop, Stop Loss, and 5m Scalp Time Limit
       const ageSec = (now - pos.openedAt) / 1000;
+      const hitHardLossSwitch = pos.unrealizedPnlUsd <= -5;
       const hitLiq =
         pos.side === 'LONG'
           ? pos.markPrice <= pos.liquidationPrice
@@ -439,7 +455,14 @@ export class PerpExecutionEngine {
           ? pos.markPrice <= pos.trailingStopPrice
           : pos.markPrice >= pos.trailingStopPrice);
 
-      if (hitLiq) {
+      if (hitHardLossSwitch) {
+        toClose.push({
+          id: pos.id,
+          reason: `Hard -$5 Loss Stop & Switch (${pos.unrealizedPnlUsd.toFixed(2)})`,
+          mark: pos.markPrice,
+          switchSide: true,
+        });
+      } else if (hitLiq) {
         toClose.push({ id: pos.id, reason: 'Isolated Margin Liquidation', mark: pos.markPrice });
       } else if (hitTp) {
         toClose.push({
@@ -473,6 +496,29 @@ export class PerpExecutionEngine {
             'exit',
             `CLOSED PERP ${closed.side} ${closed.symbol} (${closed.leverage}x)\nP&L: ${(closed.realizedPnlUsd ?? 0) >= 0 ? '+' : ''}$${(closed.realizedPnlUsd ?? 0).toFixed(2)}\nReason: ${item.reason}`,
           );
+        }
+        if (item.switchSide && armed) {
+          const market = marketBySym.get(closed.symbol);
+          if (market) {
+            const oppSide: 'LONG' | 'SHORT' = closed.side === 'LONG' ? 'SHORT' : 'LONG';
+            const flipped = this.openPosition({
+              symbol: closed.symbol,
+              side: oppSide,
+              leverage: closed.leverage,
+              marginUsd: closed.marginUsd,
+              market,
+              source: closed.source,
+              linkedMarketId: closed.linkedMarketId,
+              rationale: `Auto side-switch ${closed.side}->${oppSide} after -$5 hard loss stop on ${closed.symbol}.`,
+            });
+            if (flipped) {
+              onPositionOpened?.(flipped);
+              onAlert?.(
+                'entry',
+                `SWITCHED PERP ${closed.side} -> ${flipped.side} ${flipped.symbol} (${flipped.leverage}x)\nEntry: $${flipped.entryPrice.toFixed(2)} · Notional: $${flipped.notionalUsd}`,
+              );
+            }
+          }
         }
       }
     }

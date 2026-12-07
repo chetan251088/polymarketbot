@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import { Send } from 'lucide-react';
-import type { EngineSnapshot, TelegramInlineButton } from '../shared/types.ts';
+import type {
+  EngineSnapshot,
+  TelegramInlineButton,
+  TelegramNotificationScope,
+} from '../shared/types.ts';
 
 interface TelegramRpcViewProps {
   snapshot: EngineSnapshot;
@@ -10,6 +14,8 @@ interface TelegramRpcViewProps {
     alertOnEntry?: boolean;
     alertOnExit?: boolean;
     alertOnProtection?: boolean;
+    notificationScope?: TelegramNotificationScope;
+    pollingEnabled?: boolean;
   }) => Promise<void>;
 }
 
@@ -18,15 +24,15 @@ type DeckCategory = 'monitor' | 'analytics' | 'execution' | 'controls';
 const FREQTRADE_KEYBOARDS: Record<DeckCategory, Array<Array<{ label: string; cmd: string; danger?: boolean }>>> = {
   monitor: [
     [
-      { label: '/apex', cmd: '/apex' },
-      { label: '/perp', cmd: '/perp' },
+      { label: '/notify', cmd: '/notify' },
+      { label: '/maxorder', cmd: '/maxorder' },
       { label: '/status table', cmd: '/status table' },
-      { label: '/balance', cmd: '/balance' },
+      { label: '/clob', cmd: '/clob' },
     ],
     [
-      { label: '/indicators', cmd: '/indicators' },
-      { label: '/whitelist', cmd: '/whitelist' },
-      { label: '/clob', cmd: '/clob' },
+      { label: '/balance', cmd: '/balance' },
+      { label: '/apex', cmd: '/apex' },
+      { label: '/perp', cmd: '/perp' },
       { label: '/why', cmd: '/why' },
     ],
   ],
@@ -46,8 +52,8 @@ const FREQTRADE_KEYBOARDS: Record<DeckCategory, Array<Array<{ label: string; cmd
   ],
   execution: [
     [
-      { label: '/perplong BTC 8 250', cmd: '/perplong BTC 8 250' },
-      { label: '/perpshort BTC 8 250', cmd: '/perpshort BTC 8 250' },
+      { label: '/perplong BTC 8 10', cmd: '/perplong BTC 8 10' },
+      { label: '/perpshort BTC 8 10', cmd: '/perpshort BTC 8 10' },
       { label: '/perpclose all', cmd: '/perpclose all', danger: true },
       { label: '/forceenter', cmd: '/forceenter' },
     ],
@@ -60,15 +66,15 @@ const FREQTRADE_KEYBOARDS: Record<DeckCategory, Array<Array<{ label: string; cmd
   ],
   controls: [
     [
-      { label: '/start', cmd: '/start' },
-      { label: '/stopbuy', cmd: '/stopbuy' },
-      { label: '/stop', cmd: '/stop' },
+      { label: '/maxorder 5', cmd: '/maxorder 5' },
+      { label: '/maxorder 10', cmd: '/maxorder 10' },
+      { label: '/maxorder 25', cmd: '/maxorder 25' },
       { label: '/reload_config', cmd: '/reload_config' },
     ],
     [
-      { label: '/toggle apex', cmd: '/toggle apex' },
-      { label: '/toggle perp', cmd: '/toggle perp' },
-      { label: '/toggle supertrend', cmd: '/toggle supertrend' },
+      { label: '/start', cmd: '/start' },
+      { label: '/stopbuy', cmd: '/stopbuy' },
+      { label: '/stop', cmd: '/stop' },
       { label: '/kill', cmd: '/kill', danger: true },
     ],
   ],
@@ -276,7 +282,30 @@ export function TelegramRpcView({
             <h2 className="text-xs font-medium text-[#94A3B8]">
               Live Telegram Bot API Bridge
             </h2>
+            {telegram.conflictWarning && (
+              <div className="border border-[#EF4444]/40 bg-[#EF4444]/10 px-3 py-2 text-[11px] text-[#EF4444] leading-relaxed">
+                {telegram.conflictWarning}
+              </div>
+            )}
             <div className="border border-[#1E2530] bg-[#0F1318] divide-y divide-[#1E2530] text-xs">
+              <div className="px-3.5 py-2.5 flex justify-between">
+                <span className="text-[#64748B]">Instance Identity</span>
+                <span className="tabular text-[#F1F5F9]">{telegram.instanceLabel}</span>
+              </div>
+              <div className="px-3.5 py-2.5 flex justify-between items-center gap-2">
+                <span className="text-[#64748B]">Live Bot Polling</span>
+                <button
+                  type="button"
+                  onClick={() => void onUpdatePrefs({ pollingEnabled: !telegram.pollingEnabled })}
+                  className={`px-2.5 py-1 text-[11px] font-medium border transition-colors ${
+                    telegram.pollingEnabled
+                      ? 'border-[#10B981]/50 text-[#10B981] bg-[#10B981]/10'
+                      : 'border-[#F59E0B]/50 text-[#F59E0B] bg-[#F59E0B]/10'
+                  }`}
+                >
+                  {telegram.pollingEnabled ? 'Active' : 'Paused (VPS Safe)'}
+                </button>
+              </div>
               <div className="px-3.5 py-2.5 flex justify-between">
                 <span className="text-[#64748B]">Connection State</span>
                 <span
@@ -286,7 +315,11 @@ export function TelegramRpcView({
                       : 'text-[#F59E0B] font-medium'
                   }
                 >
-                  {telegram.liveConnected ? 'Live Polling + Callbacks' : 'Interactive Console Mode'}
+                  {telegram.liveConnected
+                    ? 'Live Polling + Callbacks'
+                    : telegram.pollingEnabled
+                      ? 'Interactive Console Mode'
+                      : 'Paused on Preview'}
                 </span>
               </div>
               <div className="px-3.5 py-2.5 flex justify-between">
@@ -300,15 +333,20 @@ export function TelegramRpcView({
                 </span>
               </div>
               <div className="px-3.5 py-2.5 flex justify-between">
+                <span className="text-[#64748B]">Max Order Cap</span>
+                <span className="tabular text-[#F59E0B] font-medium">
+                  ${snapshot.engine.maxOrderUsd} / trade
+                </span>
+              </div>
+              <div className="px-3.5 py-2.5 flex justify-between">
                 <span className="text-[#64748B]">Commands &amp; Callbacks</span>
                 <span className="tabular text-[#22D3EE]">{telegram.messagesProcessed}</span>
               </div>
             </div>
             <p className="text-[11px] text-[#64748B] leading-relaxed">
-              Add <span className="tabular text-[#94A3B8]">TELEGRAM_BOT_TOKEN</span> and{' '}
-              <span className="tabular text-[#94A3B8]">TELEGRAM_CHAT_ID</span> in your environment
-              Secrets to mirror every interactive inline keyboard and two-step confirmation directly
-              to your Telegram app.
+              {telegram.isPreviewEnvironment
+                ? 'AI Studio Preview automatically pauses Telegram polling so your deployed VPS receives all commands and alerts without 409 conflicts. Only enable polling here if your VPS is stopped.'
+                : 'Live Telegram polling is active on this host. Set TELEGRAM_INSTANCE_NAME in .env to customize the host tag shown in Telegram alerts.'}
             </p>
           </div>
 
@@ -316,6 +354,47 @@ export function TelegramRpcView({
             <h2 className="text-xs font-medium text-[#94A3B8]">
               Push Alert Subscriptions (Cold Plane)
             </h2>
+            <div className="border border-[#1E2530] bg-[#0F1318] p-3 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#94A3B8]">Notification Scope</span>
+                <span className="text-[11px] tabular text-[#22D3EE]">
+                  {telegram.notificationScope === 'LIVE_ONLY'
+                    ? 'Live Only'
+                    : telegram.notificationScope === 'PAPER_ONLY'
+                      ? 'Paper Only'
+                      : 'Both'}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    ['LIVE_ONLY', 'Live Only'],
+                    ['PAPER_ONLY', 'Paper Only'],
+                    ['BOTH', 'Both'],
+                  ] as const
+                ).map(([scope, label]) => {
+                  const active = telegram.notificationScope === scope;
+                  return (
+                    <button
+                      key={scope}
+                      type="button"
+                      onClick={() => void onUpdatePrefs({ notificationScope: scope })}
+                      className={`px-2 py-1.5 text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                        active
+                          ? 'border-[#22D3EE]/60 text-[#22D3EE] bg-[#22D3EE]/12'
+                          : 'border-[#2A3441] text-[#94A3B8] hover:text-[#F1F5F9] bg-[#090B0E]'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-[#64748B]">
+                Also switchable anytime directly inside Telegram via{' '}
+                <span className="tabular text-[#94A3B8]">/notify</span>.
+              </p>
+            </div>
             <div className="divide-y divide-[#1E2530] border border-[#1E2530] bg-[#0F1318] text-xs">
               {(
                 [

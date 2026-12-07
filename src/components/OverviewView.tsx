@@ -369,7 +369,21 @@ export function OverviewView({
                               {exec.controllerName}
                             </div>
                             <div className="text-[11px] text-[#64748B] truncate">
-                              {exec.marketQuestion} · {exec.status}
+                              {exec.marketQuestion} · {exec.closingPending ? 'SELLING' : exec.status}
+                              {typeof exec.liveWinProb === 'number' && (
+                                <span
+                                  className={
+                                    exec.tradeHealth === 'WINNING'
+                                      ? ' text-[#10B981]'
+                                      : exec.tradeHealth === 'DANGER_FLIP'
+                                        ? ' text-[#EF4444]'
+                                        : ' text-[#F59E0B]'
+                                  }
+                                >
+                                  {' '}
+                                  · Odds {(exec.liveWinProb * 100).toFixed(0)}%
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td className="py-2.5 px-3 tabular">
@@ -407,11 +421,12 @@ export function OverviewView({
                           >
                             <button
                               type="button"
+                              disabled={Boolean(exec.closingPending)}
                               onClick={() => void onForceExit(exec.id)}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] text-[#EF4444] border border-[#EF4444]/30 hover:bg-[#EF4444]/10 transition-colors whitespace-nowrap"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] text-[#EF4444] border border-[#EF4444]/30 hover:bg-[#EF4444]/10 disabled:opacity-50 transition-colors whitespace-nowrap"
                             >
                               <XCircle className="w-3 h-3" />
-                              Exit
+                              {exec.closingPending ? 'Selling' : 'Exit'}
                             </button>
                           </td>
                         </tr>

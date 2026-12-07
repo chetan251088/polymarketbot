@@ -43,7 +43,7 @@ const masterControlSchema = z.object({
 
 const strategyPatchSchema = z.object({
   enabled: z.boolean().optional(),
-  maxAllocationUsd: z.number().min(25).max(5000).optional(),
+  maxAllocationUsd: z.number().min(1).max(500).optional(),
   minEdgePct: z.number().min(0.001).max(0.25).optional(),
   cooldownSec: z.number().min(2).max(300).optional(),
   maxSpreadBps: z.number().min(20).max(1500).optional(),
@@ -85,9 +85,9 @@ const protectionPatchSchema = z.object({
   exposureCap: z
     .object({
       enabled: z.boolean().optional(),
-      maxTotalExposureUsd: z.number().min(100).max(50000).optional(),
+      maxTotalExposureUsd: z.number().min(10).max(50000).optional(),
       maxConcurrentPositions: z.number().min(1).max(25).optional(),
-      maxSinglePositionUsd: z.number().min(25).max(10000).optional(),
+      maxSinglePositionUsd: z.number().min(1).max(500).optional(),
     })
     .optional(),
   toxicityShield: z
@@ -108,6 +108,8 @@ const telegramPrefsSchema = z.object({
   alertOnEntry: z.boolean().optional(),
   alertOnExit: z.boolean().optional(),
   alertOnProtection: z.boolean().optional(),
+  notificationScope: z.enum(['LIVE_ONLY', 'PAPER_ONLY', 'BOTH']).optional(),
+  pollingEnabled: z.boolean().optional(),
 });
 
 const catalystInjectSchema = z.object({
@@ -145,6 +147,7 @@ async function startServer(): Promise<void> {
   engine.setTelegramProviders(
     () => telegramRpc.getStatus(),
     () => telegramRpc.getLog(),
+    () => telegramRpc.getPersistedPrefs(),
   );
 
   // Mount Hermes Agent Control Plane (/api/agent/manifest, /pulse, /stream, /exec)
@@ -203,8 +206,27 @@ async function startServer(): Promise<void> {
   // --- BTC 5m Micro-Arb & Sub-Second Dynamic Flip Routes ---
   const microFlipSchema = z.object({
     targetSide: z.enum(['YES', 'NO']).optional(),
-    sizeUsd: z.number().min(25).max(2500).optional(),
+    sizeUsd: z.number().min(1).max(500).optional(),
     reason: z.string().max(160).optional(),
+  });
+
+  const maxOrderSchema = z.object({
+    maxOrderUsd: z.number().min(1).max(500),
+  });
+
+  app.patch('/api/engine/max-order', (req, res) => {
+    if (HEADLESS_MODE && !verifyAgentBearerToken(req.headers.authorization)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return;
+    }
+    const parsed = maxOrderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ ok: false, error: 'maxOrderUsd must be a number between 1 and 500' });
+      return;
+    }
+    const maxOrderUsd = engine.setMaxOrderUsd(parsed.data.maxOrderUsd);
+    broadcastState();
+    res.json({ ok: true, maxOrderUsd });
   });
 
   app.patch('/api/micro-arb/config', (req, res) => {
@@ -346,19 +368,25 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, clob: status });
   });
 
+  app.post('/api/clob/redeem', async (_req, res) => {
+    const result = await engine.redeemResolvedPositions();
+    broadcastState();
+    res.json({ ok: true, ...result });
+  });
+
   const perpOrderSchema = z.object({
     symbol: z.enum(['BTC-PERP', 'ETH-PERP', 'SOL-PERP']),
     side: z.enum(['LONG', 'SHORT']),
     leverage: z.number().min(1).max(25).optional(),
-    marginUsd: z.number().min(25).max(5000).optional(),
+    marginUsd: z.number().min(1).max(500).optional(),
   });
 
   const perpConfigSchema = z.object({
     autoScalpEnabled: z.boolean().optional(),
     autoDeltaHedgeEnabled: z.boolean().optional(),
     defaultLeverage: z.number().min(1).max(25).optional(),
-    maxPerpNotionalUsd: z.number().min(500).max(200000).optional(),
-    defaultMarginUsd: z.number().min(25).max(5000).optional(),
+    maxPerpNotionalUsd: z.number().min(10).max(200000).optional(),
+    defaultMarginUsd: z.number().min(1).max(500).optional(),
     takeProfitRoePct: z.number().min(0.01).max(1.5).optional(),
     stopLossRoePct: z.number().min(0.01).max(0.8).optional(),
     trailingActivationRoePct: z.number().min(0.005).max(0.8).optional(),

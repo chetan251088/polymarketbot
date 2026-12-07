@@ -30,7 +30,7 @@ export const DEFAULT_PROTECTIONS: ProtectionRulesConfig = {
     enabled: true,
     maxTotalExposureUsd: 2500,
     maxConcurrentPositions: 5,
-    maxSinglePositionUsd: 600,
+    maxSinglePositionUsd: 10,
   },
   toxicityShield: {
     enabled: true,
@@ -54,17 +54,33 @@ export class ProtectionManager {
   private locks: ProtectionLock[] = [];
   private recentStopLosses: StopLossEvent[] = [];
   private consecutiveLosses = 0;
+  private hardMaxOrderUsd = 10;
+
+  public setHardMaxOrderUsd(usd: number): number {
+    this.hardMaxOrderUsd = Math.round(Math.max(1, Math.min(500, usd)) * 100) / 100;
+    this.config.exposureCap.maxSinglePositionUsd = this.hardMaxOrderUsd;
+    return this.hardMaxOrderUsd;
+  }
+
+  public getHardMaxOrderUsd(): number {
+    return this.hardMaxOrderUsd;
+  }
 
   public getConfig(): ProtectionRulesConfig {
     return structuredClone(this.config);
   }
 
   public updateConfig(patch: Partial<ProtectionRulesConfig>): ProtectionRulesConfig {
+    const nextExposure = { ...this.config.exposureCap, ...(patch.exposureCap ?? {}) };
+    nextExposure.maxSinglePositionUsd = Math.max(
+      1,
+      Math.min(this.hardMaxOrderUsd, nextExposure.maxSinglePositionUsd),
+    );
     this.config = {
       stoplossGuard: { ...this.config.stoplossGuard, ...(patch.stoplossGuard ?? {}) },
       maxDrawdown: { ...this.config.maxDrawdown, ...(patch.maxDrawdown ?? {}) },
       cooldownPeriod: { ...this.config.cooldownPeriod, ...(patch.cooldownPeriod ?? {}) },
-      exposureCap: { ...this.config.exposureCap, ...(patch.exposureCap ?? {}) },
+      exposureCap: nextExposure,
       toxicityShield: { ...this.config.toxicityShield, ...(patch.toxicityShield ?? {}) },
     };
     return this.getConfig();
@@ -201,15 +217,19 @@ export class ProtectionManager {
     // Consecutive loss throttle (reduces stake smoothly on losing streak)
     const streakFactor = Math.max(0.35, 1 - this.consecutiveLosses * 0.18);
     const requestedUsd = Math.max(
-      25,
-      Math.round(availableCashUsd * Math.max(0.015, scaledKelly) * streakFactor),
+      3,
+      Math.min(
+        this.hardMaxOrderUsd,
+        Math.round(availableCashUsd * Math.max(0.015, scaledKelly) * streakFactor * 100) / 100,
+      ),
     );
     const hardCap = Math.min(
+      this.hardMaxOrderUsd,
       strategy.maxAllocationUsd,
       this.config.exposureCap.maxSinglePositionUsd,
       availableCashUsd * 0.45,
     );
-    const approvedUsd = Math.max(0, Math.round(Math.min(requestedUsd, hardCap)));
+    const approvedUsd = Math.max(0, Math.round(Math.min(requestedUsd, hardCap) * 100) / 100);
 
     return {
       kellyFraction: Math.round(scaledKelly * 10000) / 10000,
@@ -295,7 +315,8 @@ export class ProtectionManager {
       (!sameMarketControllerActive &&
         activeExecutors.length < this.config.exposureCap.maxConcurrentPositions &&
         engine.totalExposureUsd + proposedUsd <= this.config.exposureCap.maxTotalExposureUsd &&
-        proposedUsd >= 15);
+        proposedUsd >= 1 &&
+        proposedUsd <= this.hardMaxOrderUsd + 0.01);
     gates.push({
       gateName: 'Exposure & Concurrency Cap',
       passed: exposureOk,

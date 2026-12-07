@@ -31,7 +31,7 @@ export const microArbConfigSchema = z.object({
   flipImpulseUsd: z.number().min(4).max(150).optional(),
   flipProbShiftPct: z.number().min(0.015).max(0.25).optional(),
   maxFlipsPerWindow: z.number().min(1).max(12).optional(),
-  maxSizeUsd: z.number().min(5).max(2500).optional(),
+  maxSizeUsd: z.number().min(1).max(500).optional(),
 });
 
 const agentExecSchema = z.discriminatedUnion('action', [
@@ -42,14 +42,19 @@ const agentExecSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('kill') }),
   z.object({ action: z.literal('reset_kill') }),
   z.object({
+    action: z.literal('set_max_order'),
+    maxOrderUsd: z.number().min(1).max(500),
+  }),
+  z.object({ action: z.literal('redeem_positions') }),
+  z.object({
     action: z.literal('enter_5m'),
     side: z.enum(['YES', 'NO']),
-    sizeUsd: z.number().min(5).max(2500).optional(),
+    sizeUsd: z.number().min(1).max(500).optional(),
   }),
   z.object({
     action: z.literal('flip_5m'),
     targetSide: z.enum(['YES', 'NO']).optional(),
-    sizeUsd: z.number().min(5).max(2500).optional(),
+    sizeUsd: z.number().min(1).max(500).optional(),
     reason: z.string().max(160).optional(),
   }),
   z.object({
@@ -84,7 +89,7 @@ const agentExecSchema = z.discriminatedUnion('action', [
     symbol: z.enum(['BTC-PERP', 'ETH-PERP', 'SOL-PERP']),
     side: z.enum(['LONG', 'SHORT']),
     leverage: z.number().min(1).max(25).optional(),
-    marginUsd: z.number().min(5).max(5000).optional(),
+    marginUsd: z.number().min(1).max(500).optional(),
   }),
   z.object({
     action: z.literal('perp_close'),
@@ -165,8 +170,26 @@ export async function executeAgentCommand(
       };
     }
 
+    case 'set_max_order': {
+      const maxOrderUsd = engine.setMaxOrderUsd(cmd.maxOrderUsd);
+      onMutated?.();
+      return {
+        status: 200,
+        body: { ok: true, action: 'set_max_order', maxOrderUsd, execUs: Math.round((performance.now() - t0) * 1000) },
+      };
+    }
+
+    case 'redeem_positions': {
+      const redeem = await engine.redeemResolvedPositions();
+      onMutated?.();
+      return {
+        status: 200,
+        body: { ok: true, action: 'redeem_positions', ...redeem, execUs: Math.round((performance.now() - t0) * 1000) },
+      };
+    }
+
     case 'enter_5m': {
-      const opened = engine.forceEnter(cmd.side, 'pm-btc-5m-updown', cmd.sizeUsd ?? 200);
+      const opened = engine.forceEnter(cmd.side, 'pm-btc-5m-updown', cmd.sizeUsd ?? engine.getMaxOrderUsd());
       if (!opened) {
         return { status: 409, body: { ok: false, error: 'Unable to enter BTC 5m position' } };
       }
@@ -293,8 +316,10 @@ export function buildAgentManifest(headlessMode: boolean): Record<string, unknow
       exec: 'POST /api/agent/exec (single unified tool execution bus)',
     },
     actions: [
-      { action: 'pulse', description: 'Return compact real-time 5-exchange spot, quorum, BTC 5m book, open positions, flips, and P&L.' },
-      { action: 'enter_5m', params: { side: 'YES | NO', sizeUsd: '25..2500' }, description: 'Immediately snipe BTC 5m UP (YES) or DOWN (NO) IOC.' },
+      { action: 'pulse', description: 'Return compact real-time 5-exchange spot, quorum, BTC 5m book, open positions, flips, maxOrderUsd, and P&L.' },
+      { action: 'set_max_order', params: { maxOrderUsd: '1..500 (default 10)' }, description: 'Dynamically update global max USD order size across CLOB, Protections, Micro-Arb, and Perps (persisted to disk).' },
+      { action: 'redeem_positions', description: 'Redeem all resolved winning Polymarket CTF positions on-chain back to USDC.e and refresh wallet balance.' },
+      { action: 'enter_5m', params: { side: 'YES | NO', sizeUsd: '1..maxOrderUsd' }, description: 'Immediately snipe BTC 5m UP (YES) or DOWN (NO) IOC.' },
       { action: 'flip_5m', params: { targetSide: 'optional YES | NO', sizeUsd: 'optional', reason: 'optional' }, description: 'Atomically close open BTC 5m position and reverse into opposite side in <1ms.' },
       { action: 'set_micro_arb', params: { patch: 'MicroArbConfig partial' }, description: 'Tune quorum threshold, micro-edge %, flip impulse $, flip interval ms, max flips per window, or toggle auto-flip.' },
       { action: 'arm', description: 'Arm trading engine (live paper or live CLOB mode).' },
@@ -306,7 +331,7 @@ export function buildAgentManifest(headlessMode: boolean): Record<string, unknow
       { action: 'close_position', params: { executorId: 'string' }, description: 'Force close a specific Polymarket PositionExecutor.' },
       { action: 'toggle_strategy', params: { strategyId: STRATEGY_IDS, enabled: 'boolean' }, description: 'Enable or disable any of the 13 modular strategy controllers.' },
       { action: 'update_router', params: { patch: 'SmartOrderRouterConfig partial' }, description: 'Update Maker-First Post-Only Smart Order Router settings.' },
-      { action: 'perp_open', params: { symbol: 'BTC-PERP|ETH-PERP|SOL-PERP', side: 'LONG|SHORT', leverage: '1..25', marginUsd: '25..5000' }, description: 'Open isolated perpetual futures position.' },
+      { action: 'perp_open', params: { symbol: 'BTC-PERP|ETH-PERP|SOL-PERP', side: 'LONG|SHORT', leverage: '1..25', marginUsd: '1..maxOrderUsd' }, description: 'Open isolated perpetual futures position.' },
       { action: 'perp_close', params: { positionId: 'string' }, description: 'Close a perpetual position.' },
       { action: 'perp_flatten', description: 'Flatten all open perpetual positions.' },
       { action: 'unlock_risk', params: { target: 'all | lockId' }, description: 'Clear active Freqtrade risk protection locks.' },

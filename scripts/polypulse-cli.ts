@@ -5,13 +5,15 @@
  * Usage:
  *   npm run cli -- pulse
  *   npm run cli -- manifest
- *   npm run cli -- enter YES 250
+ *   npm run cli -- enter YES 10
  *   npm run cli -- flip
- *   npm run cli -- flip NO 300
+ *   npm run cli -- flip NO 10
+ *   npm run cli -- maxorder 15
+ *   npm run cli -- redeem
  *   npm run cli -- arm | disarm | stop_entry | kill | reset_kill | flatten
  *   npm run cli -- config --auto-flip=true --flip-ms=450 --quorum=3 --edge=0.011
  *   npm run cli -- strategy btc_latency_scalp on|off
- *   npm run cli -- perp BTC-PERP LONG 5 200
+ *   npm run cli -- perp BTC-PERP LONG 5 10
  *   npm run cli -- watch
  */
 import 'dotenv/config';
@@ -81,6 +83,21 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'maxorder') {
+    const val = Number(args[1]);
+    if (!Number.isFinite(val) || val < 1 || val > 500) {
+      process.stderr.write('Usage: npm run cli -- maxorder <usd> (between 1 and 500)\n');
+      process.exit(1);
+    }
+    await execAction({ action: 'set_max_order', maxOrderUsd: val });
+    return;
+  }
+
+  if (cmd === 'redeem') {
+    await execAction({ action: 'redeem_positions' });
+    return;
+  }
+
   if (cmd === 'enter') {
     const side = (args[1] || 'YES').toUpperCase();
     const sizeUsd = args[2] ? Number(args[2]) : undefined;
@@ -142,7 +159,7 @@ async function main(): Promise<void> {
   }
 
   process.stderr.write(
-    `Unknown command "${cmd}". Try: pulse | manifest | enter | flip | arm | disarm | kill | flatten | config | strategy | perp | watch\n`,
+    `Unknown command "${cmd}". Try: pulse | manifest | enter | flip | maxorder | redeem | arm | disarm | kill | flatten | config | strategy | perp | watch\n`,
   );
   process.exit(1);
 }

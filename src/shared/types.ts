@@ -246,6 +246,14 @@ export interface PositionExecutorRecord {
   slippageBps?: number;
   executionLatencyUs?: number;
   feeOrRebateUsd?: number;
+  tokenId?: string;
+  liveOrderId?: string;
+  syncedFromPolymarket?: boolean;
+  closingPending?: boolean;
+  entryWinProb?: number;
+  liveWinProb?: number;
+  peakWinProb?: number;
+  tradeHealth?: 'WINNING' | 'WATCH' | 'DANGER_FLIP';
 }
 
 export interface ProtectionRulesConfig {
@@ -304,8 +312,14 @@ export interface TelegramMessage {
   inlineKeyboard?: TelegramInlineButton[][];
 }
 
+export type TelegramNotificationScope = 'LIVE_ONLY' | 'PAPER_ONLY' | 'BOTH';
+
 export interface TelegramStatus {
   liveConnected: boolean;
+  pollingEnabled: boolean;
+  isPreviewEnvironment: boolean;
+  instanceLabel: string;
+  conflictWarning: string | null;
   botUsername: string | null;
   chatConfigured: boolean;
   maskedChatId: string | null;
@@ -313,6 +327,7 @@ export interface TelegramStatus {
   alertOnEntry: boolean;
   alertOnExit: boolean;
   alertOnProtection: boolean;
+  notificationScope: TelegramNotificationScope;
   messagesProcessed: number;
 }
 
@@ -327,6 +342,12 @@ export interface PolymarketClobStatus {
   signatureType: number;
   usdcBalance: number | null;
   usdcAllowance: number | null;
+  positionsValueUsd?: number | null;
+  portfolioValueUsd?: number | null;
+  openPositionsCount?: number;
+  redeemableCount?: number;
+  lastRedeemAt?: number | null;
+  totalRedeemedUsd?: number;
   openClobOrders: number;
   geoBlocked: boolean | null;
   geoCountry: string | null;
@@ -371,6 +392,7 @@ export interface EngineRuntimeState {
   ticksProcessed: number;
   uptimeSec: number;
   startedAt: number;
+  maxOrderUsd: number;
 }
 
 export type PerpSymbol = 'BTC-PERP' | 'ETH-PERP' | 'SOL-PERP';
@@ -797,7 +819,13 @@ export interface MicroFlipEvent {
   marketId: string;
   fromSide: 'YES' | 'NO';
   toSide: 'YES' | 'NO';
-  trigger: 'STRIKE_CROSS' | 'QUORUM_SNAP' | 'PERP_CVD_FLIP' | 'AGENT_OVERRIDE';
+  trigger:
+    | 'STRIKE_CROSS'
+    | 'QUORUM_SNAP'
+    | 'PERP_CVD_FLIP'
+    | 'ODDS_DETERIORATION'
+    | 'HARD_LOSS_SWITCH'
+    | 'AGENT_OVERRIDE';
   flipLatencyUs: number;
   closedPnlUsd: number;
   oldExitPrice: number;
