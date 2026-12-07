@@ -229,7 +229,13 @@ export class PolymarketClobWsFeed {
         const bestBid = Number(ch.best_bid);
         const bestAsk = Number(ch.best_ask);
         const existing = this.books.get(chAsset);
-        if (Number.isFinite(bestBid) && Number.isFinite(bestAsk) && bestBid > 0 && bestAsk < 1) {
+        if (
+          Number.isFinite(bestBid) &&
+          Number.isFinite(bestAsk) &&
+          bestBid > 0 &&
+          bestAsk < 1 &&
+          bestBid < bestAsk
+        ) {
           const bids = existing?.bids.length
             ? [{ price: Math.round(bestBid * 1000) / 1000, size: existing.bids[0].size }, ...existing.bids.slice(1)]
             : [{ price: Math.round(bestBid * 1000) / 1000, size: 250 }];
@@ -245,7 +251,13 @@ export class PolymarketClobWsFeed {
     if (eventType === 'best_bid_ask' && assetId) {
       const bestBid = Number(ev.best_bid);
       const bestAsk = Number(ev.best_ask);
-      if (Number.isFinite(bestBid) && Number.isFinite(bestAsk) && bestBid > 0 && bestAsk < 1) {
+      if (
+        Number.isFinite(bestBid) &&
+        Number.isFinite(bestAsk) &&
+        bestBid > 0 &&
+        bestAsk < 1 &&
+        bestBid < bestAsk
+      ) {
         const existing = this.books.get(assetId);
         const bids = existing?.bids.length
           ? [{ price: Math.round(bestBid * 1000) / 1000, size: existing.bids[0].size }, ...existing.bids.slice(1)]
@@ -265,14 +277,36 @@ export class PolymarketClobWsFeed {
     now: number,
     rawTs: unknown,
   ): void {
-    const bestBid = bids[0]?.price ?? 0.49;
-    const bestAsk = asks[0]?.price ?? Math.min(0.99, bestBid + 0.02);
-    const bidSize = bids[0]?.size ?? 100;
-    const askSize = asks[0]?.size ?? 100;
+    // Derive missing side from the live opposing side — NEVER default empty bids to 0.49!
+    let bestAsk = asks[0]?.price;
+    let bestBid = bids[0]?.price;
+
+    if (bestBid === undefined && bestAsk !== undefined) {
+      bestBid = clamp(bestAsk - 0.01, 0.001, 0.99);
+    } else if (bestAsk === undefined && bestBid !== undefined) {
+      bestAsk = clamp(bestBid + 0.01, 0.01, 0.999);
+    } else if (bestBid === undefined && bestAsk === undefined) {
+      return;
+    }
+
+    // Never emit an inverted/crossed book
+    if (bestBid! >= bestAsk!) {
+      if (bids.length === 0) {
+        bestBid = clamp(bestAsk! - 0.01, 0.001, bestAsk! - 0.001);
+      } else if (asks.length === 0) {
+        bestAsk = clamp(bestBid! + 0.01, bestBid! + 0.001, 0.999);
+      } else {
+        // Ignore stale crossed snapshot
+        return;
+      }
+    }
+
+    const bidSize = bids[0]?.size ?? 0;
+    const askSize = asks[0]?.size ?? 0;
     const microPrice =
-      bidSize + askSize > 0
-        ? (bestBid * askSize + bestAsk * bidSize) / (bidSize + askSize)
-        : (bestBid + bestAsk) / 2;
+      bidSize > 0 && askSize > 0
+        ? (bestBid! * askSize + bestAsk! * bidSize) / (bidSize + askSize)
+        : (bestBid! + bestAsk!) / 2;
 
     const sumBid = bids.slice(0, 4).reduce((s, l) => s + l.size, 0);
     const sumAsk = asks.slice(0, 4).reduce((s, l) => s + l.size, 0);
@@ -283,8 +317,8 @@ export class PolymarketClobWsFeed {
       assetId,
       bids,
       asks,
-      bestBid: Math.round(bestBid * 1000) / 1000,
-      bestAsk: Math.round(bestAsk * 1000) / 1000,
+      bestBid: Math.round(bestBid! * 1000) / 1000,
+      bestAsk: Math.round(bestAsk! * 1000) / 1000,
       microPrice: Math.round(microPrice * 10000) / 10000,
       ofiScore: Math.round(ofiScore * 1000) / 1000,
       updatedAt: now,

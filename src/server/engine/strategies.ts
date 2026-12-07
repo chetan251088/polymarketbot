@@ -31,17 +31,17 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     description:
       'Best-in-class 6-factor institutional crypto scalper fusing Perp-Spot lead basis, live Taker CVD flow, liquidation cascade sweeps, OFI acceleration, volatility squeeze regime, and funding crowding tilt across Polymarket + BTC-PERP.',
     enabled: true,
-    maxAllocationUsd: 600,
-    minEdgePct: 0.011,
-    cooldownSec: 10,
-    maxSpreadBps: 360,
-    kellyMultiplier: 0.3,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.022,
+    cooldownSec: 20,
+    maxSpreadBps: 320,
+    kellyMultiplier: 0.25,
     tripleBarrier: {
-      takeProfitPct: 0.052,
-      stopLossPct: 0.026,
-      trailingActivationPct: 0.02,
-      trailingDeltaPct: 0.009,
-      timeLimitSec: 85,
+      takeProfitPct: 0.2,
+      stopLossPct: 0.16,
+      trailingActivationPct: 0.11,
+      trailingDeltaPct: 0.05,
+      timeLimitSec: 180,
     },
   },
   {
@@ -52,18 +52,18 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     origin: 'Perp + Polymarket',
     description:
       'Exploits perp-to-spot lead basis dislocations on Polymarket 5m/15m binaries while pairing directional Polymarket exposure with automatic isolated BTC-PERP delta hedges.',
-    enabled: true,
-    maxAllocationUsd: 520,
-    minEdgePct: 0.01,
-    cooldownSec: 14,
-    maxSpreadBps: 380,
-    kellyMultiplier: 0.28,
+    enabled: false,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.022,
+    cooldownSec: 25,
+    maxSpreadBps: 320,
+    kellyMultiplier: 0.24,
     tripleBarrier: {
-      takeProfitPct: 0.038,
-      stopLossPct: 0.022,
-      trailingActivationPct: 0.016,
-      trailingDeltaPct: 0.008,
-      timeLimitSec: 110,
+      takeProfitPct: 0.18,
+      stopLossPct: 0.15,
+      trailingActivationPct: 0.1,
+      trailingDeltaPct: 0.045,
+      timeLimitSec: 180,
     },
   },
   {
@@ -74,18 +74,18 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     origin: 'Cross-Asset Quant',
     description:
       'Captures 300–1500ms repricing lag when BTC breaks out with strong CVD & perp basis while ETH-PERP, SOL-PERP, and lagging crypto Polymarket contracts have not yet caught up.',
-    enabled: true,
-    maxAllocationUsd: 460,
-    minEdgePct: 0.01,
-    cooldownSec: 12,
-    maxSpreadBps: 380,
-    kellyMultiplier: 0.26,
+    enabled: false,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.022,
+    cooldownSec: 25,
+    maxSpreadBps: 320,
+    kellyMultiplier: 0.24,
     tripleBarrier: {
-      takeProfitPct: 0.044,
-      stopLossPct: 0.022,
-      trailingActivationPct: 0.018,
-      trailingDeltaPct: 0.008,
-      timeLimitSec: 75,
+      takeProfitPct: 0.18,
+      stopLossPct: 0.15,
+      trailingActivationPct: 0.1,
+      trailingDeltaPct: 0.045,
+      timeLimitSec: 160,
     },
   },
   {
@@ -96,18 +96,18 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     origin: 'Funding Carry Desk',
     description:
       'Harvests extreme perpetual funding APR (> +30% or < -20%) via delta-neutral carry positions while fading overcrowded retail positioning on Polymarket binaries.',
-    enabled: true,
-    maxAllocationUsd: 420,
-    minEdgePct: 0.009,
-    cooldownSec: 22,
-    maxSpreadBps: 420,
-    kellyMultiplier: 0.22,
+    enabled: false,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.022,
+    cooldownSec: 35,
+    maxSpreadBps: 340,
+    kellyMultiplier: 0.2,
     tripleBarrier: {
-      takeProfitPct: 0.036,
-      stopLossPct: 0.021,
-      trailingActivationPct: 0.015,
-      trailingDeltaPct: 0.007,
-      timeLimitSec: 140,
+      takeProfitPct: 0.18,
+      stopLossPct: 0.15,
+      trailingActivationPct: 0.1,
+      trailingDeltaPct: 0.045,
+      timeLimitSec: 200,
     },
   },
   {
@@ -119,17 +119,17 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     description:
       'Activates exclusively in the final 12–90 seconds of 5m/15m BTC windows when binary gamma explodes near priceToBeat, firing only on confirmed CVD + velocity crossings.',
     enabled: true,
-    maxAllocationUsd: 480,
-    minEdgePct: 0.016,
-    cooldownSec: 9,
-    maxSpreadBps: 440,
-    kellyMultiplier: 0.28,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.025,
+    cooldownSec: 20,
+    maxSpreadBps: 350,
+    kellyMultiplier: 0.25,
     tripleBarrier: {
-      takeProfitPct: 0.085,
-      stopLossPct: 0.032,
-      trailingActivationPct: 0.028,
-      trailingDeltaPct: 0.012,
-      timeLimitSec: 55,
+      takeProfitPct: 0.28,
+      stopLossPct: 0.18,
+      trailingActivationPct: 0.14,
+      trailingDeltaPct: 0.06,
+      timeLimitSec: 90,
     },
   },
   {
@@ -141,17 +141,17 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     description:
       'Detects multi-exchange BTC spot velocity and distance to Price-to-Beat before Polymarket CLOB odds adjust.',
     enabled: true,
-    maxAllocationUsd: 450,
-    minEdgePct: 0.014,
-    cooldownSec: 12,
-    maxSpreadBps: 360,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.024,
+    cooldownSec: 20,
+    maxSpreadBps: 320,
     kellyMultiplier: 0.25,
     tripleBarrier: {
-      takeProfitPct: 0.048,
-      stopLossPct: 0.032,
-      trailingActivationPct: 0.022,
-      trailingDeltaPct: 0.011,
-      timeLimitSec: 95,
+      takeProfitPct: 0.22,
+      stopLossPct: 0.16,
+      trailingActivationPct: 0.11,
+      trailingDeltaPct: 0.05,
+      timeLimitSec: 180,
     },
   },
   {
@@ -162,18 +162,18 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     origin: 'Hummingbot V2',
     description:
       'Hummingbot pmm_dynamic + Avellaneda-Stoikov reservation-price skew using live NATR volatility spread scaling and VPIN toxicity guards.',
-    enabled: true,
-    maxAllocationUsd: 350,
-    minEdgePct: 0.008,
-    cooldownSec: 16,
-    maxSpreadBps: 450,
+    enabled: false,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.018,
+    cooldownSec: 25,
+    maxSpreadBps: 360,
     kellyMultiplier: 0.2,
     tripleBarrier: {
-      takeProfitPct: 0.026,
-      stopLossPct: 0.022,
-      trailingActivationPct: 0.014,
-      trailingDeltaPct: 0.007,
-      timeLimitSec: 120,
+      takeProfitPct: 0.14,
+      stopLossPct: 0.14,
+      trailingActivationPct: 0.08,
+      trailingDeltaPct: 0.04,
+      timeLimitSec: 160,
     },
   },
   {
@@ -184,18 +184,18 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     origin: 'Cross-Venue Arb',
     description:
       'Captures YES_ask + NO_ask < $1.00 structural arbitrage and Hummingbot XEMM cross-window 5m vs 15m implied odds divergences.',
-    enabled: true,
-    maxAllocationUsd: 500,
-    minEdgePct: 0.005,
-    cooldownSec: 10,
-    maxSpreadBps: 420,
-    kellyMultiplier: 0.35,
+    enabled: false,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.015,
+    cooldownSec: 20,
+    maxSpreadBps: 340,
+    kellyMultiplier: 0.3,
     tripleBarrier: {
-      takeProfitPct: 0.018,
-      stopLossPct: 0.012,
-      trailingActivationPct: 0.01,
-      trailingDeltaPct: 0.004,
-      timeLimitSec: 80,
+      takeProfitPct: 0.15,
+      stopLossPct: 0.14,
+      trailingActivationPct: 0.08,
+      trailingDeltaPct: 0.04,
+      timeLimitSec: 150,
     },
   },
   {
@@ -207,17 +207,17 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     description:
       'Reads multi-level Polymarket CLOB bid/ask pressure (OFI) and spot acceleration to front-run short-horizon sweeps.',
     enabled: true,
-    maxAllocationUsd: 400,
-    minEdgePct: 0.012,
-    cooldownSec: 15,
-    maxSpreadBps: 340,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.022,
+    cooldownSec: 22,
+    maxSpreadBps: 300,
     kellyMultiplier: 0.22,
     tripleBarrier: {
-      takeProfitPct: 0.04,
-      stopLossPct: 0.028,
-      trailingActivationPct: 0.018,
-      trailingDeltaPct: 0.009,
-      timeLimitSec: 75,
+      takeProfitPct: 0.2,
+      stopLossPct: 0.16,
+      trailingActivationPct: 0.11,
+      trailingDeltaPct: 0.05,
+      timeLimitSec: 160,
     },
   },
   {
@@ -228,18 +228,18 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     origin: 'Event Engine',
     description:
       'Snipes rapid repricing impulses triggered by cross-venue liquidation sweeps and high-impact macro/crypto catalysts.',
-    enabled: true,
-    maxAllocationUsd: 380,
-    minEdgePct: 0.015,
-    cooldownSec: 20,
-    maxSpreadBps: 480,
+    enabled: false,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.025,
+    cooldownSec: 30,
+    maxSpreadBps: 360,
     kellyMultiplier: 0.2,
     tripleBarrier: {
-      takeProfitPct: 0.055,
-      stopLossPct: 0.035,
-      trailingActivationPct: 0.025,
-      trailingDeltaPct: 0.012,
-      timeLimitSec: 110,
+      takeProfitPct: 0.22,
+      stopLossPct: 0.16,
+      trailingActivationPct: 0.11,
+      trailingDeltaPct: 0.05,
+      timeLimitSec: 160,
     },
   },
   {
@@ -250,18 +250,18 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     origin: 'Hummingbot V2',
     description:
       'Hummingbot directional_trading.macd_bb_v1: requires concurrent MACD histogram trend crossover and Bollinger Band %B volatility breakout.',
-    enabled: true,
-    maxAllocationUsd: 420,
-    minEdgePct: 0.011,
-    cooldownSec: 14,
-    maxSpreadBps: 380,
-    kellyMultiplier: 0.24,
+    enabled: false,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.022,
+    cooldownSec: 24,
+    maxSpreadBps: 320,
+    kellyMultiplier: 0.22,
     tripleBarrier: {
-      takeProfitPct: 0.044,
-      stopLossPct: 0.028,
-      trailingActivationPct: 0.02,
-      trailingDeltaPct: 0.01,
-      timeLimitSec: 90,
+      takeProfitPct: 0.2,
+      stopLossPct: 0.16,
+      trailingActivationPct: 0.11,
+      trailingDeltaPct: 0.05,
+      timeLimitSec: 160,
     },
   },
   {
@@ -272,18 +272,18 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     origin: 'Freqtrade Core',
     description:
       'Freqtrade flagship Supertrend + Multi-EMA + Wilder RSI-14 filter (inspired by NostalgiaForInfinity): enters only when trend flips with non-exhausted RSI.',
-    enabled: true,
-    maxAllocationUsd: 400,
-    minEdgePct: 0.012,
-    cooldownSec: 16,
-    maxSpreadBps: 380,
-    kellyMultiplier: 0.23,
+    enabled: false,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.022,
+    cooldownSec: 24,
+    maxSpreadBps: 320,
+    kellyMultiplier: 0.22,
     tripleBarrier: {
-      takeProfitPct: 0.046,
-      stopLossPct: 0.03,
-      trailingActivationPct: 0.021,
-      trailingDeltaPct: 0.01,
-      timeLimitSec: 105,
+      takeProfitPct: 0.2,
+      stopLossPct: 0.16,
+      trailingActivationPct: 0.11,
+      trailingDeltaPct: 0.05,
+      timeLimitSec: 180,
     },
   },
   {
@@ -294,23 +294,23 @@ export const DEFAULT_STRATEGIES: StrategyControllerConfig[] = [
     origin: 'Hummingbot V2',
     description:
       'Hummingbot generic.grid_strike: captures sharp CLOB probability overshoots outside fair-value Bollinger bands as independent TripleBarrier grid legs.',
-    enabled: true,
-    maxAllocationUsd: 340,
-    minEdgePct: 0.01,
-    cooldownSec: 15,
-    maxSpreadBps: 420,
+    enabled: false,
+    maxAllocationUsd: 10,
+    minEdgePct: 0.022,
+    cooldownSec: 25,
+    maxSpreadBps: 320,
     kellyMultiplier: 0.2,
     tripleBarrier: {
-      takeProfitPct: 0.032,
-      stopLossPct: 0.024,
-      trailingActivationPct: 0.015,
-      trailingDeltaPct: 0.008,
-      timeLimitSec: 85,
+      takeProfitPct: 0.18,
+      stopLossPct: 0.15,
+      trailingActivationPct: 0.1,
+      trailingDeltaPct: 0.045,
+      timeLimitSec: 160,
     },
   },
 ];
 
-const MODELED_FEE_PCT = 0.0025; // 25 bps effective CLOB taker + slippage buffer
+const MODELED_FEE_PCT = 0.015; // Realistic 1.5% Polymarket dynamic crypto taker fee + crossing spread buffer
 
 /**
  * Evaluates all 10 modular Strategy Controllers (Apex Flagship + Perp-Poly Arb + User Repo + Hummingbot V2 + Freqtrade Core)
@@ -343,11 +343,21 @@ export function evaluateStrategyControllers(params: {
         const buyYes = apex.bias === 'LONG';
         const entry = buyYes ? target.yesAsk : target.noAsk;
         const baseProb = buyYes ? target.modelUpProb : 1 - target.modelUpProb;
-        const apexBoost = Math.min(0.068, (Math.abs(apex.compositeScore) / 100) * 0.065);
-        const modelSideProb = Math.min(0.96, baseProb + apexBoost);
+        const apexBoost = Math.min(0.028, (Math.abs(apex.compositeScore) / 100) * 0.028);
+        const modelSideProb = Math.min(0.95, baseProb + apexBoost);
         const rawEdge = modelSideProb - entry;
         const netEdge = rawEdge - MODELED_FEE_PCT;
-        if (rawEdge > 0.007) {
+        const momentumOk = buyYes
+          ? btc.leadQuorumDirection === 1 && btc.leadQuorumCount >= 3
+          : btc.leadQuorumDirection === -1 && btc.leadQuorumCount >= 3;
+        if (
+          momentumOk &&
+          entry >= 0.22 &&
+          entry <= 0.78 &&
+          modelSideProb >= 0.53 &&
+          rawEdge <= 0.18 &&
+          netEdge >= strat.minEdgePct
+        ) {
           intents.push({
             controllerId: strat.id,
             marketId: target.id,
@@ -395,15 +405,26 @@ export function evaluateStrategyControllers(params: {
       }
     }
 
-    // 1. BTC 5m/15m Latency Scalp (Upgraded from user's btc_scalp.py)
+    // 1. BTC 5m/15m Latency Scalp (Requires confirmed multi-venue spot momentum & sane model vs book)
     if (strat.id === 'btc_latency_scalp') {
       for (const m of [btc5m, btc15m]) {
         if (!m || m.secondsRemaining < 22) continue;
         const upRawEdge = m.modelUpProb - m.yesAsk;
         const downRawEdge = 1 - m.modelUpProb - m.noAsk;
+        const upNet = upRawEdge - MODELED_FEE_PCT;
+        const downNet = downRawEdge - MODELED_FEE_PCT;
 
-        if (upRawEdge > downRawEdge && upRawEdge > 0.006) {
-          const netEdge = upRawEdge - MODELED_FEE_PCT;
+        if (
+          upRawEdge > downRawEdge &&
+          upNet >= strat.minEdgePct &&
+          upRawEdge <= 0.18 &&
+          m.yesAsk >= 0.22 &&
+          m.yesAsk <= 0.78 &&
+          m.modelUpProb >= 0.53 &&
+          btc.leadQuorumDirection === 1 &&
+          btc.leadQuorumCount >= 3 &&
+          (btc.impulse250msUsd >= 8 || btc.impulse1sUsd >= 15)
+        ) {
           const dist = btc.medianPrice - m.priceToBeat;
           intents.push({
             controllerId: strat.id,
@@ -414,11 +435,19 @@ export function evaluateStrategyControllers(params: {
             modelProb: m.modelUpProb,
             marketImpliedProb: m.yesAsk,
             rawEdgePct: upRawEdge,
-            netEdgePct: netEdge,
+            netEdgePct: upNet,
             summary: `Spot $${btc.medianPrice.toFixed(1)} (${dist >= 0 ? '+' : ''}$${dist.toFixed(1)} vs beat) velocity ${btc.velocityPerSec >= 0 ? '+' : ''}$${btc.velocityPerSec.toFixed(1)}/s implies ${(m.modelUpProb * 100).toFixed(1)}% UP vs ${(m.yesAsk * 100).toFixed(1)}% CLOB ask.`,
           });
-        } else if (downRawEdge > 0.006) {
-          const netEdge = downRawEdge - MODELED_FEE_PCT;
+        } else if (
+          downNet >= strat.minEdgePct &&
+          downRawEdge <= 0.18 &&
+          m.noAsk >= 0.22 &&
+          m.noAsk <= 0.78 &&
+          1 - m.modelUpProb >= 0.53 &&
+          btc.leadQuorumDirection === -1 &&
+          btc.leadQuorumCount >= 3 &&
+          (btc.impulse250msUsd <= -8 || btc.impulse1sUsd <= -15)
+        ) {
           const dist = btc.medianPrice - m.priceToBeat;
           intents.push({
             controllerId: strat.id,
@@ -429,7 +458,7 @@ export function evaluateStrategyControllers(params: {
             modelProb: 1 - m.modelUpProb,
             marketImpliedProb: m.noAsk,
             rawEdgePct: downRawEdge,
-            netEdgePct: netEdge,
+            netEdgePct: downNet,
             summary: `Spot $${btc.medianPrice.toFixed(1)} (${dist >= 0 ? '+' : ''}$${dist.toFixed(1)} vs beat) velocity ${btc.velocityPerSec.toFixed(1)}/s implies ${((1 - m.modelUpProb) * 100).toFixed(1)}% DOWN vs ${(m.noAsk * 100).toFixed(1)}% CLOB ask.`,
           });
         }
@@ -519,17 +548,22 @@ export function evaluateStrategyControllers(params: {
       for (const m of markets) {
         if (m.category === 'Macro Event') continue;
         if (m.secondsRemaining < 25) continue;
-        if (Math.abs(m.ofiScore) >= 0.34) {
+        if (Math.abs(m.ofiScore) >= 0.48) {
           const buyYes = m.ofiScore > 0;
           const entry = buyYes ? m.yesAsk : m.noAsk;
-          if (entry < 0.15 || entry > 0.85) continue;
-          const modelSideProb = Math.min(
-            0.96,
-            (buyYes ? m.yesMid : m.noMid) + Math.abs(m.ofiScore) * 0.048,
-          );
+          if (entry < 0.22 || entry > 0.78) continue;
+          // On BTC 5m/15m, require live spot quorum agreement so OFI never fights spot direction
+          if (
+            (m.id === 'pm-btc-5m-updown' || m.id === 'pm-btc-15m-updown') &&
+            (btc.leadQuorumCount < 3 || btc.leadQuorumDirection !== (buyYes ? 1 : -1))
+          ) {
+            continue;
+          }
+          const fairBase = buyYes ? m.modelUpProb : 1 - m.modelUpProb;
+          const modelSideProb = Math.min(0.95, fairBase + Math.abs(m.ofiScore) * 0.024);
           const rawEdge = modelSideProb - entry;
           const netEdge = rawEdge - MODELED_FEE_PCT;
-          if (rawEdge > 0.005) {
+          if (modelSideProb >= 0.53 && rawEdge <= 0.18 && netEdge >= strat.minEdgePct) {
             intents.push({
               controllerId: strat.id,
               marketId: m.id,
@@ -748,12 +782,13 @@ export function evaluateStrategyControllers(params: {
 
         const buyYes = cvdBull;
         const entry = buyYes ? m.yesAsk : m.noAsk;
+        if (entry < 0.22 || entry > 0.78) continue;
         const gammaUrgency = (92 - m.secondsRemaining) / 92; // 0..1 higher closer to resolution
-        const gammaBoost = Math.min(0.095, 0.03 + gammaUrgency * 0.055);
-        const modelSideProb = Math.min(0.96, (buyYes ? m.modelUpProb : 1 - m.modelUpProb) + gammaBoost);
+        const gammaBoost = Math.min(0.042, 0.015 + gammaUrgency * 0.027);
+        const modelSideProb = Math.min(0.95, (buyYes ? m.modelUpProb : 1 - m.modelUpProb) + gammaBoost);
         const rawEdge = modelSideProb - entry;
         const netEdge = rawEdge - MODELED_FEE_PCT;
-        if (rawEdge > 0.01) {
+        if (modelSideProb >= 0.54 && rawEdge <= 0.18 && netEdge >= strat.minEdgePct) {
           intents.push({
             controllerId: strat.id,
             marketId: m.id,

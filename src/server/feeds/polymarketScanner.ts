@@ -71,6 +71,8 @@ export class PolymarketScanner {
   private lastCatalystVelocityTs = 0;
   private lastSynced5mBucket = 0;
   private lastSynced15mBucket = 0;
+  private verifiedStrike5mBucket = 0;
+  private verifiedStrike15mBucket = 0;
   private btcRolloverSyncInFlight = false;
   public readonly clobWs = new PolymarketClobWsFeed();
 
@@ -110,6 +112,17 @@ export class PolymarketScanner {
     const m = this.markets.get(marketId);
     if (!m) return false;
     return /^\d{10,}$/.test(m.yesTokenId) && Boolean(this.clobWs.getLiveBook(m.yesTokenId));
+  }
+
+  public hasVerifiedStrike(marketId: string): boolean {
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (marketId === 'pm-btc-5m-updown') {
+      return this.verifiedStrike5mBucket === Math.floor(nowSec / 300) * 300;
+    }
+    if (marketId === 'pm-btc-15m-updown') {
+      return this.verifiedStrike15mBucket === Math.floor(nowSec / 900) * 900;
+    }
+    return true;
   }
 
   public getCatalysts(): NewsCatalystEvent[] {
@@ -225,34 +238,40 @@ export class PolymarketScanner {
       const refPrice = Number.isFinite(rawRef) && rawRef > 0 ? rawRef : btc.medianPrice;
       const remSec = is5m ? btc.window5mRemainingSec : btc.window15mRemainingSec;
 
-      // Reset history cleanly on new 5m/15m window roll OR when initial seed deviates >15% from live spot
+      const nowSec = Math.floor(now / 1000);
+      const bucket5m = Math.floor(nowSec / 300) * 300;
+      const bucket15m = Math.floor(nowSec / 900) * 900;
+      const hasVerified = is5m
+        ? this.verifiedStrike5mBucket === bucket5m
+        : this.verifiedStrike15mBucket === bucket15m;
+
+      // Only fall back to local reference price if exact exchange candle open hasn't synced yet
       const anchorDrifted =
         m.priceToBeat <= 0 ||
         !Number.isFinite(m.priceToBeat) ||
         Math.abs(m.priceToBeat - btc.medianPrice) / btc.medianPrice > 0.15;
-      if (anchorDrifted || (Math.abs(m.priceToBeat - refPrice) > 0.01 && remSec > m.windowSeconds - 6)) {
+      if (
+        !hasVerified &&
+        (anchorDrifted || (Math.abs(m.priceToBeat - refPrice) > 0.01 && remSec > m.windowSeconds - 6))
+      ) {
         m.priceToBeat = refPrice;
         m.history = [];
       }
 
       m.secondsRemaining = remSec;
 
-      // Digital option fair probability P(S_T > K) incorporating bounded live spot velocity drift
-      const safeVolBps = Number.isFinite(btc.volatilityBps) ? btc.volatilityBps : 14.5;
-      const safeVelocity = clamp(btc.velocityPerSec, -250, 250);
-      const sigmaPerSqrtSec = Math.max(0.00018, (safeVolBps / 10_000) / Math.sqrt(60));
+      // Calibrated digital option fair probability P(S_T > K) with realistic ~2s repricing lag drift
+      const safeVolBps = Number.isFinite(btc.volatilityBps) ? btc.volatilityBps : 16;
+      const safeVelocity = clamp(btc.velocityPerSec, -200, 200);
+      const sigmaPerSqrtSec = clamp((safeVolBps / 10_000) / Math.sqrt(60), 0.000062, 0.00018);
       const tau = Math.max(8, remSec);
-      const rawDrift = safeVelocity * Math.min(14, tau * 0.15);
-      const boundedDrift = clamp(rawDrift, -btc.medianPrice * 0.08, btc.medianPrice * 0.08);
+      const rawDrift = safeVelocity * Math.min(2.2, tau * 0.04);
+      const boundedDrift = clamp(rawDrift, -btc.medianPrice * 0.015, btc.medianPrice * 0.015);
       const projectedSpot = Math.max(1, btc.medianPrice + boundedDrift);
       const logMoneyness = Math.log(projectedSpot / Math.max(1, m.priceToBeat));
       const zScore = logMoneyness / (sigmaPerSqrtSec * Math.sqrt(tau));
       const fairUp = clamp(normalCdf(zScore), 0.04, 0.96);
       m.modelUpProb = fairUp;
-
-      const nowSec = Math.floor(now / 1000);
-      const bucket5m = Math.floor(nowSec / 300) * 300;
-      const bucket15m = Math.floor(nowSec / 900) * 900;
       if (
         !this.btcRolloverSyncInFlight &&
         ((is5m && bucket5m !== this.lastSynced5mBucket) ||
@@ -266,15 +285,15 @@ export class PolymarketScanner {
 
       // If live Polymarket CLOB L2 WebSocket has real quotes for this window's token, use REAL book prices!
       const liveWsBook = /^\d{10,}$/.test(m.yesTokenId) ? this.clobWs.getLiveBook(m.yesTokenId) : null;
-      if (liveWsBook) {
+      if (liveWsBook && liveWsBook.bestBid < liveWsBook.bestAsk) {
         m.yesBid = liveWsBook.bestBid;
         m.yesAsk = liveWsBook.bestAsk;
         m.yesMid = Math.round(liveWsBook.microPrice * 1000) / 1000;
-        m.noBid = Math.round(clamp(1 - liveWsBook.bestAsk, 0.01, 0.99) * 1000) / 1000;
-        m.noAsk = Math.round(clamp(1 - liveWsBook.bestBid, 0.01, 0.99) * 1000) / 1000;
+        m.noBid = Math.round(clamp(1 - liveWsBook.bestAsk, 0.001, 0.999) * 1000) / 1000;
+        m.noAsk = Math.round(clamp(1 - liveWsBook.bestBid, 0.001, 0.999) * 1000) / 1000;
         m.noMid = Math.round((1 - m.yesMid) * 1000) / 1000;
         m.paritySumAsk = Math.round((m.yesAsk + m.noAsk) * 10000) / 10000;
-        m.spreadBps = Math.round(((m.yesAsk - m.yesBid) / Math.max(0.05, m.yesMid)) * 10_000);
+        m.spreadBps = Math.max(0, Math.round(((m.yesAsk - m.yesBid) / Math.max(0.05, m.yesMid)) * 10_000));
         m.ofiScore = liveWsBook.ofiScore;
         m.toxicityScore = Math.round(
           clamp(
@@ -370,15 +389,15 @@ export class PolymarketScanner {
     for (const m of this.markets.values()) {
       if (m.id === 'pm-btc-5m-updown' || m.id === 'pm-btc-15m-updown') continue;
       const liveWsBook = this.clobWs.getLiveBook(m.yesTokenId);
-      if (liveWsBook) {
+      if (liveWsBook && liveWsBook.bestBid < liveWsBook.bestAsk) {
         m.yesBid = liveWsBook.bestBid;
         m.yesAsk = liveWsBook.bestAsk;
         m.yesMid = Math.round(liveWsBook.microPrice * 1000) / 1000;
-        m.noBid = Math.round(clamp(1 - liveWsBook.bestAsk, 0.02, 0.97) * 1000) / 1000;
-        m.noAsk = Math.round(clamp(1 - liveWsBook.bestBid, 0.03, 0.98) * 1000) / 1000;
+        m.noBid = Math.round(clamp(1 - liveWsBook.bestAsk, 0.001, 0.999) * 1000) / 1000;
+        m.noAsk = Math.round(clamp(1 - liveWsBook.bestBid, 0.001, 0.999) * 1000) / 1000;
         m.noMid = Math.round((1 - m.yesMid) * 1000) / 1000;
         m.paritySumAsk = Math.round((m.yesAsk + m.noAsk) * 10000) / 10000;
-        m.spreadBps = Math.round(((m.yesAsk - m.yesBid) / Math.max(0.05, m.yesMid)) * 10_000);
+        m.spreadBps = Math.max(0, Math.round(((m.yesAsk - m.yesBid) / Math.max(0.05, m.yesMid)) * 10_000));
         m.ofiScore = liveWsBook.ofiScore;
         m.toxicityScore = Math.round(clamp(0.1 + Math.abs(liveWsBook.ofiScore) * 0.45, 0.05, 0.9) * 1000) / 1000;
         m.modelUpProb = clamp(liveWsBook.microPrice + liveWsBook.ofiScore * 0.014, 0.04, 0.96);
@@ -401,9 +420,52 @@ export class PolymarketScanner {
   }
 
   /**
+   * Fetches the exact BTC candle open price for a Polymarket 5m/15m window bucket
+   * from Binance public klines (with Coinbase Exchange candle fallback) so priceToBeat
+   * is always accurate even when the bot starts mid-window.
+   */
+  private async fetchExactWindowOpenPrice(
+    interval: '5m' | '15m',
+    bucketSec: number,
+  ): Promise<number | null> {
+    try {
+      const res = await fetch(
+        `https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=${interval}&startTime=${bucketSec * 1000}&limit=1`,
+        { signal: AbortSignal.timeout(3500) },
+      );
+      if (res.ok) {
+        const rows = (await res.json()) as Array<Array<string | number>>;
+        const open = Number(rows?.[0]?.[1]);
+        if (Number.isFinite(open) && open > 1000) return Math.round(open * 100) / 100;
+      }
+    } catch {
+      // fallback below
+    }
+
+    try {
+      const gran = interval === '5m' ? 300 : 900;
+      const startIso = new Date(bucketSec * 1000).toISOString();
+      const endIso = new Date((bucketSec + gran) * 1000).toISOString();
+      const res = await fetch(
+        `https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=${gran}&start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}`,
+        { signal: AbortSignal.timeout(3500) },
+      );
+      if (res.ok) {
+        const rows = (await res.json()) as Array<number[]>;
+        const match = rows?.find((r) => r[0] === bucketSec) ?? rows?.[rows.length - 1];
+        const open = Number(match?.[3]);
+        if (Number.isFinite(open) && open > 1000) return Math.round(open * 100) / 100;
+      }
+    } catch {
+      // non-fatal
+    }
+    return null;
+  }
+
+  /**
    * Resolves the active Polymarket BTC 5m (`btc-updown-5m-<epoch>`) and BTC 15m
-   * (`btc-updown-15m-<epoch>`) markets from Gamma API so real numeric CLOB token IDs
-   * and live CLOB L2 WebSocket books power live order execution.
+   * (`btc-updown-15m-<epoch>`) markets from Gamma API + exact exchange window open price
+   * so real numeric CLOB token IDs, accurate strikes, and live CLOB L2 WS books power execution.
    */
   private async syncLiveBtcWindowTokens(): Promise<void> {
     const nowSec = Math.floor(Date.now() / 1000);
@@ -419,10 +481,25 @@ export class PolymarketScanner {
     await Promise.all(
       specs.map(async (spec) => {
         try {
-          const res = await fetch(
-            `https://gamma-api.polymarket.com/events?slug=${encodeURIComponent(spec.slug)}`,
-            { signal: AbortSignal.timeout(4000) },
-          );
+          const [res, exactOpen] = await Promise.all([
+            fetch(
+              `https://gamma-api.polymarket.com/events?slug=${encodeURIComponent(spec.slug)}`,
+              { signal: AbortSignal.timeout(4000) },
+            ),
+            this.fetchExactWindowOpenPrice(spec.is5m ? '5m' : '15m', spec.bucket),
+          ]);
+          const contract = this.markets.get(spec.id);
+          if (!contract) return;
+
+          if (typeof exactOpen === 'number' && exactOpen > 1000) {
+            if (Math.abs(contract.priceToBeat - exactOpen) > 0.01) {
+              contract.priceToBeat = exactOpen;
+              contract.history = [];
+            }
+            if (spec.is5m) this.verifiedStrike5mBucket = spec.bucket;
+            else this.verifiedStrike15mBucket = spec.bucket;
+          }
+
           if (!res.ok) return;
           const events = (await res.json()) as Array<{
             title?: string;
@@ -434,9 +511,6 @@ export class PolymarketScanner {
           const tokens = JSON.parse(gm.clobTokenIds) as string[];
           if (!Array.isArray(tokens) || tokens.length < 2) return;
           if (!/^\d{10,}$/.test(tokens[0]) || !/^\d{10,}$/.test(tokens[1])) return;
-
-          const contract = this.markets.get(spec.id);
-          if (!contract) return;
 
           const tokenChanged = contract.yesTokenId !== tokens[0];
           contract.slug = spec.slug;

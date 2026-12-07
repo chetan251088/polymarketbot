@@ -100,6 +100,7 @@ export class PolyPulseEngine {
   private pendingCloseExecutorIds = new Set<string>();
   private lastCloseRetryAt = new Map<string, number>();
   private lastLossSwitchAt = new Map<string, number>();
+  private lastMarketCloseAt = new Map<string, number>();
   private restoredTelegramPrefs: PersistedTelegramPrefs | null = null;
   private lastBtc5mRolloverBucket = 0;
   private lastBtc15mRolloverBucket = 0;
@@ -186,21 +187,44 @@ export class PolyPulseEngine {
         this.router.updateConfig(saved.routerConfig);
       }
       if (saved.microArbConfig) {
-        this.microArb.updateConfig(saved.microArbConfig);
+        // Automatically upgrade legacy hair-trigger anti-whipsaw thresholds from older memory snapshots
+        const upgradedMicro = {
+          ...saved.microArbConfig,
+          minMicroEdgePct: Math.max(0.022, saved.microArbConfig.minMicroEdgePct ?? 0.024),
+          entryCooldownMs: Math.max(6_000, saved.microArbConfig.entryCooldownMs ?? 8_000),
+          minFlipIntervalMs: Math.max(10_000, saved.microArbConfig.minFlipIntervalMs ?? 12_000),
+          flipImpulseUsd: Math.max(24, saved.microArbConfig.flipImpulseUsd ?? 28),
+          flipProbShiftPct: Math.max(0.09, saved.microArbConfig.flipProbShiftPct ?? 0.1),
+          maxFlipsPerWindow: Math.min(2, saved.microArbConfig.maxFlipsPerWindow ?? 2),
+        };
+        this.microArb.updateConfig(upgradedMicro);
       }
       if (saved.telegramPrefs) {
         this.restoredTelegramPrefs = saved.telegramPrefs;
       }
       if (Array.isArray(saved.strategies)) {
+        const legacyConflictingIds = new Set<StrategyId>([
+          'hb_grid_strike',
+          'clob_market_maker',
+          'yes_no_parity_arb',
+          'news_event_sniper',
+          'funding_carry_arb',
+          'hb_macd_bb_v1',
+          'ft_supertrend_rsi',
+          'perp_polymarket_hedge',
+          'cross_asset_lead_lag',
+        ]);
         for (const s of saved.strategies) {
+          const isLegacyTightSl = (s.tripleBarrier?.stopLossPct ?? 0) < 0.08;
+          const defStrat = DEFAULT_STRATEGIES.find((d) => d.id === s.id);
           this.updateStrategy(s.id, {
-            enabled: s.enabled,
+            enabled: isLegacyTightSl && legacyConflictingIds.has(s.id) ? false : s.enabled,
             maxAllocationUsd: Math.min(this.maxOrderUsd, s.maxAllocationUsd),
-            minEdgePct: s.minEdgePct,
-            cooldownSec: s.cooldownSec,
-            maxSpreadBps: s.maxSpreadBps,
+            minEdgePct: Math.max(defStrat?.minEdgePct ?? 0.02, s.minEdgePct),
+            cooldownSec: Math.max(15, s.cooldownSec),
+            maxSpreadBps: Math.min(360, s.maxSpreadBps),
             kellyMultiplier: s.kellyMultiplier,
-            tripleBarrier: s.tripleBarrier,
+            tripleBarrier: isLegacyTightSl && defStrat ? defStrat.tripleBarrier : s.tripleBarrier,
           });
         }
       }
@@ -990,35 +1014,50 @@ export class PolyPulseEngine {
             : Math.round(Math.max(exec.trailingStopPrice, nextTrail) * 10000) / 10000;
       }
 
-      // Evaluate TripleBarrier exit conditions
-      if (pnlPct >= tb.takeProfitPct) {
+      // Evaluate TripleBarrier exit conditions (with 8s spread-jitter floor on stop-loss & hold-winners-to-settlement)
+      const isStrongBtcWinner =
+        (market.id === 'pm-btc-5m-updown' || market.id === 'pm-btc-15m-updown') &&
+        exec.markPrice >= 0.8 &&
+        (exec.liveWinProb ?? 0) >= 0.78;
+
+      if (pnlPct >= tb.takeProfitPct && !isStrongBtcWinner) {
         toClose.push({
           exec,
           reason: `Take Profit Barrier (+${(pnlPct * 100).toFixed(2)}%)`,
           exitPrice: exec.markPrice,
         });
-      } else if (exec.trailingStopPrice !== null && exec.markPrice <= exec.trailingStopPrice) {
+      } else if (
+        exec.trailingStopPrice !== null &&
+        exec.markPrice <= exec.trailingStopPrice &&
+        !isStrongBtcWinner
+      ) {
         toClose.push({
           exec,
           reason: `Trailing Stop Triggered ($${exec.trailingStopPrice.toFixed(3)})`,
           exitPrice: exec.markPrice,
         });
-      } else if (pnlPct <= -tb.stopLossPct) {
+      } else if (pnlPct <= -tb.stopLossPct && ageSec >= 8) {
         toClose.push({
           exec,
           reason: `Stop Loss Barrier (${(pnlPct * 100).toFixed(2)}%)`,
           exitPrice: exec.markPrice,
         });
-      } else if (ageSec >= tb.timeLimitSec) {
+      } else if (ageSec >= tb.timeLimitSec && !isStrongBtcWinner) {
         toClose.push({
           exec,
           reason: `Vertical Time Barrier (${tb.timeLimitSec}s)`,
           exitPrice: exec.markPrice,
         });
-      } else if (marketMatchesToken && market.windowSeconds <= 900 && market.secondsRemaining <= 8) {
+      } else if (
+        marketMatchesToken &&
+        market.windowSeconds <= 900 &&
+        market.secondsRemaining <= 8 &&
+        !isStrongBtcWinner &&
+        (exec.markPrice < 0.75 || (exec.liveWinProb ?? 0.5) < 0.65)
+      ) {
         toClose.push({
           exec,
-          reason: 'Pre-Resolution Window Guard (<8s left)',
+          reason: 'Pre-Resolution Uncertain Position Guard (<8s left)',
           exitPrice: exec.markPrice,
         });
       }
@@ -1061,7 +1100,9 @@ export class PolyPulseEngine {
       const freshPerp = this.perpFeed.getMarket('BTC-PERP');
       const oppAsk = toSide === 'YES' ? market.yesAsk : market.noAsk;
       const oppMid = toSide === 'YES' ? market.yesMid : market.noMid;
-      if (oppAsk < 0.05 || oppAsk > 0.95) return;
+      const oppFair = toSide === 'YES' ? market.modelUpProb : 1 - market.modelUpProb;
+      // Only open the opposite side if its price is reasonable (20c..78c) and odds favor it (>=54%)
+      if (oppAsk < 0.2 || oppAsk > 0.78 || oppFair < 0.54) return;
 
       const isBtcUpDown =
         market.id === 'pm-btc-5m-updown' || market.id === 'pm-btc-15m-updown';
@@ -1070,8 +1111,7 @@ export class PolyPulseEngine {
         Math.min(maxCapUsd, Math.max(3, Math.min(closedRec.sizeUsd, maxCapUsd))) * 100,
       ) / 100;
 
-      const oppFair = toSide === 'YES' ? market.modelUpProb : 1 - market.modelUpProb;
-      const netEdge = Math.max(0.002, oppFair - oppAsk - 0.0018);
+      const netEdge = Math.max(0.002, oppFair - oppAsk - 0.014);
       const slippageBps =
         Math.round(((oppAsk - oppMid) / Math.max(0.01, oppMid)) * 10_000 * 10) / 10;
       const flipLatencyUs = Math.max(12, Math.round((performance.now() - flipT0) * 1000));
@@ -1290,6 +1330,7 @@ export class PolyPulseEngine {
     const [exec] = this.activeExecutors.splice(idx, 1);
     this.pendingCloseExecutorIds.delete(exec.id);
     this.lastCloseRetryAt.delete(exec.id);
+    this.lastMarketCloseAt.set(exec.marketId, now);
     exec.closingPending = false;
 
     const sharesClosed = opts?.actualSharesSold ?? exec.shares;
@@ -1707,20 +1748,70 @@ export class PolyPulseEngine {
 
       if (this.pendingLiveMarketIds.has(market.id)) return;
 
-      // Guard against extreme-odds lottery entries (< 15c or > 85c) and stacking on one market
-      if (fill.fillPrice < 0.15 || fill.fillPrice > 0.85) {
+      const isBtcUpDown = market.id === 'pm-btc-5m-updown' || market.id === 'pm-btc-15m-updown';
+      const isFlipOrder =
+        fill.controllerName.includes('Micro-Flip') || fill.controllerName.includes('Side-Switch');
+
+      // Block live BTC 5m/15m trading until exact window open priceToBeat is verified from exchange klines
+      if (isBtcUpDown && !this.scanner.hasVerifiedStrike(market.id)) {
+        const blockKey = `live-strike:${market.id}`;
+        if (now - (this.lastBlockedTraceByKey.get(blockKey) ?? 0) > 15_000) {
+          this.lastBlockedTraceByKey.set(blockKey, now);
+          this.pushTrace({
+            id: `tr-live-strike-${now}-${++this.traceSeq}`,
+            timestamp: now,
+            controllerId: fill.controllerId,
+            controllerName: fill.controllerName,
+            marketId: market.id,
+            marketQuestion: market.question,
+            action: fill.side === 'YES' ? 'BUY_YES' : 'BUY_NO',
+            outcome: 'BLOCKED',
+            summary: `Blocked — Awaiting verified exact window open priceToBeat for ${market.slug} before live entry.`,
+            inputs: {
+              btcSpot: btc.medianPrice,
+              priceToBeat: market.priceToBeat,
+              distanceUsd: market.priceToBeat > 0 ? btc.medianPrice - market.priceToBeat : 0,
+              velocityPerSec: btc.velocityPerSec,
+              modelProb: fill.modelProb,
+              marketImpliedProb: fill.fillPrice,
+              rawEdgePct: rawEdgeOverride ?? fill.netEdgePct + 0.014,
+              netEdgePct: fill.netEdgePct,
+              ofiScore: market.ofiScore,
+              spreadBps: market.spreadBps,
+              toxicityScore: market.toxicityScore,
+              feedSpreadBps: btc.feedSpreadBps,
+            },
+            sizing: sizingOverride ?? { kellyFraction: 0.15, requestedUsd: fill.sizeUsd, approvedUsd: 0 },
+            gates: [
+              {
+                gateName: 'Verified Window Strike Check',
+                passed: false,
+                detail: `Syncing exact 5m/15m open price for ${market.slug}`,
+              },
+            ],
+          });
+        }
         return;
       }
-      const openOnMarket = this.activeExecutors.filter(
-        (e) => e.marketId === market.id && !e.syncedFromPolymarket,
-      ).length;
-      if (openOnMarket >= 2) {
+
+      // Guard against extreme-odds lottery/overpriced entries (<22c or >78c), static model-vs-book mismatches (>18c),
+      // double-stacking on the same market, and immediate re-entry churn after a close
+      if (fill.fillPrice < 0.22 || fill.fillPrice > 0.78) {
+        return;
+      }
+      if (isBtcUpDown && (fill.modelProb < 0.52 || fill.modelProb - fill.fillPrice > 0.18)) {
+        return;
+      }
+      const openOnMarket = this.activeExecutors.filter((e) => e.marketId === market.id).length;
+      if (openOnMarket >= 1) {
+        return;
+      }
+      if (!isFlipOrder && now - (this.lastMarketCloseAt.get(market.id) ?? 0) < 15_000) {
         return;
       }
 
       // Dynamic global max order cap (configurable via Telegram /maxorder; default $10 / $5 on BTC Up/Down)
-      const isBtcUpDown = market.id === 'pm-btc-5m-updown' || market.id === 'pm-btc-15m-updown';
-      const minOrderUsd = Math.ceil(5 * Math.max(0.15, fill.fillPrice) * 100) / 100;
+      const minOrderUsd = Math.ceil(5 * Math.max(0.22, fill.fillPrice) * 100) / 100;
       const maxWalletSliceUsd = Math.floor(this.engine.availableCashUsd * 0.25 * 100) / 100;
       const maxTradeUsd = isBtcUpDown ? this.getEffectiveBtcUpDownCapUsd() : this.maxOrderUsd;
       const effectiveCapUsd = Math.min(
@@ -2233,8 +2324,8 @@ export class PolyPulseEngine {
         const freshOppMid = action.side === 'YES' ? freshMarket.yesMid : freshMarket.noMid;
         const freshNetEdge = Math.max(0.002, freshOppFair - freshOppAsk - 0.0018);
 
-        // Confirm opposite side still has winning odds & valid price before firing the re-entry leg
-        if (freshOppFair < 0.5 || freshOppAsk < 0.15 || freshOppAsk > 0.85) return;
+        // Confirm opposite side still has strong winning odds & sane price (22c..75c) before firing re-entry leg
+        if (freshOppFair < 0.55 || freshOppAsk < 0.22 || freshOppAsk > 0.75) return;
 
         const slippageBps =
           Math.round(((freshOppAsk - freshOppMid) / Math.max(0.01, freshOppMid)) * 10_000 * 10) / 10;
@@ -2260,11 +2351,11 @@ export class PolyPulseEngine {
           netEdgePct: freshNetEdge,
           modelProb: freshOppFair,
           tripleBarrier: {
-            takeProfitPct: 0.045,
-            stopLossPct: 0.028,
-            trailingActivationPct: 0.018,
-            trailingDeltaPct: 0.009,
-            timeLimitSec: Math.min(75, Math.max(18, freshMarket.secondsRemaining - 8)),
+            takeProfitPct: 0.2,
+            stopLossPct: 0.16,
+            trailingActivationPct: 0.11,
+            trailingDeltaPct: 0.05,
+            timeLimitSec: Math.max(45, freshMarket.secondsRemaining - 6),
           },
           summary: action.detail,
         };
@@ -2356,11 +2447,11 @@ export class PolyPulseEngine {
       netEdgePct: action.netEdgePct,
       modelProb: action.fairProb,
       tripleBarrier: {
-        takeProfitPct: 0.042,
-        stopLossPct: 0.026,
-        trailingActivationPct: 0.018,
-        trailingDeltaPct: 0.008,
-        timeLimitSec: Math.min(80, Math.max(18, targetMarket.secondsRemaining - 8)),
+        takeProfitPct: 0.2,
+        stopLossPct: 0.16,
+        trailingActivationPct: 0.11,
+        trailingDeltaPct: 0.05,
+        timeLimitSec: Math.max(45, targetMarket.secondsRemaining - 6),
       },
       summary: action.detail,
     };
