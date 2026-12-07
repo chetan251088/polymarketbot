@@ -109,7 +109,10 @@ export class PolyPulseEngine {
   private customMaxOrderConfigured = false;
 
   private engine: EngineRuntimeState = {
-    armed: true,
+    // Boot DISARMED (2026-12-07): a restart must never silently resume live trading
+    // (restart after the day-stop flatten re-armed and re-opened positions). The
+    // operator arms explicitly via /api/agent/exec {"action":"arm"} after boot.
+    armed: false,
     mode: 'paper',
     killSwitchEngaged: false,
     maxOrderUsd: DEFAULT_MAX_ORDER_USD,
