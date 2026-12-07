@@ -12,12 +12,12 @@ export const DEFAULT_MICRO_ARB_CONFIG: MicroArbConfig = {
   enabled: true,
   dynamicFlipEnabled: true,
   minVenueQuorum: 3,           // Require >= 3 of 5 live spot venues agreeing on tick direction
-  minMicroEdgePct: 0.024,      // 2.4% net lag edge after Polymarket taker fee + spread
-  entryCooldownMs: 8_000,      // 8s entry cadence to prevent rapid overtrading churn
-  minFlipIntervalMs: 12_000,   // 12s anti-whipsaw reversal floor
-  flipImpulseUsd: 28,          // $28+ confirmed sub-second spot snap against position triggers flip
-  flipProbShiftPct: 0.1,       // 10%+ fair-probability shift against open side triggers flip
-  maxFlipsPerWindow: 2,        // Max 2 flips per 5m window to eliminate fee & spread bleed
+  minMicroEdgePct: 0.016,      // 1.6% net lag edge after Polymarket taker fee + spread
+  entryCooldownMs: 5_000,      // 5s quick-arb entry cadence
+  minFlipIntervalMs: 8_000,    // 8s anti-whipsaw reversal floor
+  flipImpulseUsd: 20,          // $20+ confirmed sub-second spot snap against position triggers flip
+  flipProbShiftPct: 0.075,     // 7.5%+ fair-probability shift against open side triggers flip
+  maxFlipsPerWindow: 2,        // Max 2 flips per window to prevent fee & spread bleed
   maxSizeUsd: 10,              // Global configurable max order cap (default $10)
 };
 
@@ -35,7 +35,7 @@ export interface MicroArbAction {
   detail: string;
 }
 
-const MODELED_IOC_FEE_PCT = 0.014; // Realistic Polymarket dynamic crypto taker fee + crossing spread buffer
+const MODELED_IOC_FEE_PCT = 0.012; // Realistic Polymarket dynamic crypto taker fee + crossing spread buffer
 const MAX_RECENT_FLIPS = 30;
 
 /**
@@ -318,14 +318,14 @@ export class MicroArbFlipEngine {
 
         if (!trigger) continue;
 
-        // Only flip into the opposite side if it is genuinely playable (22c..75c) with positive edge
+        // Only flip into the opposite side if it is genuinely playable (24c..78c) with high win odds
         const canFlipOpposite =
           allowEntries &&
           flipsThisWindow < this.config.maxFlipsPerWindow &&
-          oppAsk >= 0.22 &&
-          oppAsk <= 0.75 &&
-          oppWinProb >= 0.56 &&
-          oppNetEdge >= 0.005;
+          oppAsk >= 0.24 &&
+          oppAsk <= 0.78 &&
+          oppWinProb >= 0.58 &&
+          oppNetEdge >= 0.004;
 
         if (canFlipOpposite) {
           this.lastFlipTs = now;
@@ -339,7 +339,7 @@ export class MicroArbFlipEngine {
             trigger,
             entryPrice: oppAsk,
             fairProb: oppWinProb,
-            netEdgePct: Math.max(0.005, oppNetEdge),
+            netEdgePct: Math.max(0.004, oppNetEdge),
             sizeUsd: Math.min(
               this.hardMaxOrderUsd,
               flipSize,
@@ -351,12 +351,12 @@ export class MicroArbFlipEngine {
           break;
         }
 
-        // If trade is clearly losing (win odds < 34% & down >= 12% after >= 8s hold) and opposite side is too expensive,
+        // If trade is clearly losing (win odds < 36% & down >= 10% after >= 5s hold) and opposite side is too expensive,
         // exit cleanly to cash instead of chasing an overpriced 80c+ flip!
         if (
-          ourWinProb < 0.34 &&
-          openExec.unrealizedPnlPct <= -0.12 &&
-          now - openExec.openedAt >= 8_000
+          ourWinProb < 0.36 &&
+          openExec.unrealizedPnlPct <= -0.1 &&
+          now - openExec.openedAt >= 5_000
         ) {
           this.lastFlipTs = now;
           urgentAction = {
@@ -384,45 +384,65 @@ export class MicroArbFlipEngine {
     if (urgentAction) return urgentAction;
     if (!this.config.enabled || !armed || !allowEntries) return null;
 
-    // --- PATH B: HIGH-CONVICTION MULTI-EXCHANGE QUORUM MICRO-ARB ENTRY (BTC 5m primary) ---
-    if (!btc5m || btc5m.secondsRemaining < 20) return null;
-    const open5m = activeExecutors.find(
-      (e) => e.marketId === btc5m.id && (e.side === 'YES' || e.side === 'NO'),
-    );
+    // --- PATH B: HIGH-CONVICTION QUICK-ARB ENTRY ACROSS BOTH BTC 5m AND BTC 15m ---
+    if (now - this.lastEntryTs < this.config.entryCooldownMs || availableCashUsd < 5) {
+      return null;
+    }
 
-    if (
-      !open5m &&
-      now - this.lastEntryTs >= this.config.entryCooldownMs &&
-      btc5m.spreadBps <= 320 &&
-      btc.leadQuorumCount >= this.config.minVenueQuorum &&
-      btc.leadQuorumDirection !== 0 &&
-      availableCashUsd >= 5
-    ) {
-      const fairUp = this.computeFastFairUpProb(btc, btcPerp, btc5m);
-      const upNetEdge = fairUp - btc5m.yesAsk - MODELED_IOC_FEE_PCT;
-      const downNetEdge = 1 - fairUp - btc5m.noAsk - MODELED_IOC_FEE_PCT;
-      const buyYes = btc.leadQuorumDirection === 1;
+    for (const contract of btcContracts) {
+      // Wait 15s after window open for books/direction to establish, stop fresh entries 20s before close
+      if (
+        contract.secondsRemaining < 20 ||
+        contract.secondsRemaining > contract.windowSeconds - 15
+      ) {
+        continue;
+      }
+      if (contract.spreadBps < 0 || contract.spreadBps > 320) continue;
+
+      const openOnContract = activeExecutors.find(
+        (e) => e.marketId === contract.id && (e.side === 'YES' || e.side === 'NO'),
+      );
+      if (openOnContract) continue;
+
+      const fairUp = this.computeFastFairUpProb(btc, btcPerp, contract);
+      const upNetEdge = fairUp - contract.yesAsk - MODELED_IOC_FEE_PCT;
+      const downNetEdge = 1 - fairUp - contract.noAsk - MODELED_IOC_FEE_PCT;
+      const buyYes = upNetEdge >= downNetEdge;
       const netEdge = buyYes ? upNetEdge : downNetEdge;
-      const askPrice = buyYes ? btc5m.yesAsk : btc5m.noAsk;
+      const askPrice = buyYes ? contract.yesAsk : contract.noAsk;
       const fairSide = buyYes ? fairUp : 1 - fairUp;
-      // Require genuine sub-second multi-venue momentum impulse (not micro-tick noise)
-      const impulseAligned = buyYes
-        ? btc.impulse250msUsd >= 10 || btc.impulse1sUsd >= 18
-        : btc.impulse250msUsd <= -10 || btc.impulse1sUsd <= -18;
-      // Real-book anchor sanity guard: never trade a >18c static mismatch or <52% underdog
-      const saneModelVsBook = fairSide >= 0.52 && fairSide - askPrice <= 0.18;
 
-      if (netEdge >= this.config.minMicroEdgePct && impulseAligned && saneModelVsBook) {
-        if (askPrice < 0.22 || askPrice > 0.78) return null;
+      if (askPrice < 0.26 || askPrice > 0.78) continue;
+      // Real-book anchor sanity guard: only enter when odds clearly favor our side (>=55%) and divergence is realistic (<=18c)
+      if (fairSide < 0.55 || fairSide - askPrice > 0.18) continue;
+      if (netEdge < this.config.minMicroEdgePct) continue;
+
+      const dirSign = buyYes ? 1 : -1;
+      const quorumAligned =
+        btc.leadQuorumCount >= this.config.minVenueQuorum && btc.leadQuorumDirection === dirSign;
+      const quorumNotAgainst =
+        btc.leadQuorumCount < 3 || btc.leadQuorumDirection !== -dirSign;
+      const impulseAligned = buyYes
+        ? btc.impulse250msUsd >= 6 || btc.impulse1sUsd >= 12
+        : btc.impulse250msUsd <= -6 || btc.impulse1sUsd <= -12;
+
+      // Trigger on EITHER (A) multi-venue micro-impulse lag snipe OR (B) high-conviction 60s TWAP odds lag (>=60% fair prob, >=2.0% net edge)
+      const isQuorumLagSnipe = quorumAligned && impulseAligned;
+      const isTwapConvictionArb = fairSide >= 0.6 && netEdge >= 0.02 && quorumNotAgainst;
+
+      if (isQuorumLagSnipe || isTwapConvictionArb) {
         this.lastEntryTs = now;
         const sizeUsd = Math.min(
           this.hardMaxOrderUsd,
           this.config.maxSizeUsd,
-          Math.max(3, Math.round(availableCashUsd * Math.min(0.06, netEdge * 1.4) * 100) / 100),
+          Math.max(5, Math.round(availableCashUsd * Math.min(0.06, netEdge * 1.6) * 100) / 100),
         );
+        const modeTag = isQuorumLagSnipe
+          ? `5-Venue Micro-Arb (${btc.leadQuorumCount}/5 quorum via ${btc.fastestVenue}, 250ms ${btc.impulse250msUsd >= 0 ? '+' : ''}$${btc.impulse250msUsd.toFixed(1)})`
+          : `TWAP High-Conviction Arb (fair ${(fairSide * 100).toFixed(1)}%, spot vs 60s TWAP strike)`;
         return {
           kind: 'MICRO_ENTRY',
-          marketId: btc5m.id,
+          marketId: contract.id,
           side: buyYes ? 'YES' : 'NO',
           trigger: 'QUORUM_LAG_SNIPE',
           entryPrice: askPrice,
@@ -430,7 +450,7 @@ export class MicroArbFlipEngine {
           netEdgePct: netEdge,
           sizeUsd,
           decisionLatencyUs: Math.max(6, Math.round((performance.now() - t0) * 1000)),
-          detail: `5-Exchange Micro-Arb (${btc.leadQuorumCount}/5 quorum via ${btc.fastestVenue}, 250ms ${btc.impulse250msUsd >= 0 ? '+' : ''}$${btc.impulse250msUsd.toFixed(1)}) sniping lagging 5m ${buyYes ? 'UP' : 'DOWN'} ask $${askPrice.toFixed(3)} vs fair ${(fairSide * 100).toFixed(1)}% (+${(netEdge * 100).toFixed(2)}% net edge).`,
+          detail: `${modeTag} sniping lagging ${contract.category} ${buyYes ? 'UP' : 'DOWN'} ask $${askPrice.toFixed(3)} vs fair ${(fairSide * 100).toFixed(1)}% (+${(netEdge * 100).toFixed(2)}% net edge).`,
         };
       }
     }

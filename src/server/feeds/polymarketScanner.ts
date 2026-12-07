@@ -74,6 +74,8 @@ export class PolymarketScanner {
   private verifiedStrike5mBucket = 0;
   private verifiedStrike15mBucket = 0;
   private btcRolloverSyncInFlight = false;
+  /** Rolling 75s BTC/USD tick samples to mirror Chainlink 60s TWAP resolution */
+  private twapSamples: Array<{ ts: number; price: number }> = [];
   public readonly clobWs = new PolymarketClobWsFeed();
 
   constructor() {
@@ -228,7 +230,17 @@ export class PolymarketScanner {
     const now = Date.now();
     this.clobStatus.ticksPerSec = Math.max(1.8, Math.round((btc.sourcesActive + 1) * 1.4 * 10) / 10);
 
-    // Update BTC 5m and BTC 15m binary contracts using real spot & digital option model
+    // Record live USD-normalized spot into rolling 75s TWAP ring (throttled to >= 200ms)
+    const lastTwap = this.twapSamples[this.twapSamples.length - 1];
+    if (!lastTwap || now - lastTwap.ts >= 200) {
+      this.twapSamples.push({ ts: now, price: btc.medianPrice });
+      const cutoff = now - 75_000;
+      while (this.twapSamples.length > 0 && this.twapSamples[0].ts < cutoff) {
+        this.twapSamples.shift();
+      }
+    }
+
+    // Update BTC 5m and BTC 15m binary contracts using Chainlink 60-second BTC/USD TWAP model
     for (const id of ['pm-btc-5m-updown', 'pm-btc-15m-updown']) {
       const m = this.markets.get(id);
       if (!m) continue;
@@ -241,11 +253,13 @@ export class PolymarketScanner {
       const nowSec = Math.floor(now / 1000);
       const bucket5m = Math.floor(nowSec / 300) * 300;
       const bucket15m = Math.floor(nowSec / 900) * 900;
+      const bucketStartSec = is5m ? bucket5m : bucket15m;
+      const windowEndMs = (bucketStartSec + m.windowSeconds) * 1000;
       const hasVerified = is5m
         ? this.verifiedStrike5mBucket === bucket5m
         : this.verifiedStrike15mBucket === bucket15m;
 
-      // Only fall back to local reference price if exact exchange candle open hasn't synced yet
+      // Only fall back to local reference price if exact exchange 60s TWAP strike hasn't synced yet
       const anchorDrifted =
         m.priceToBeat <= 0 ||
         !Number.isFinite(m.priceToBeat) ||
@@ -260,17 +274,48 @@ export class PolymarketScanner {
 
       m.secondsRemaining = remSec;
 
-      // Calibrated digital option fair probability P(S_T > K) with realistic ~2s repricing lag drift
-      const safeVolBps = Number.isFinite(btc.volatilityBps) ? btc.volatilityBps : 16;
+      // Exact Chainlink 60-second TWAP digital option fair probability P(TWAP_60s(T) >= K)
+      const safeVolBps = Number.isFinite(btc.volatilityBps) ? btc.volatilityBps : 14;
       const safeVelocity = clamp(btc.velocityPerSec, -200, 200);
       const sigmaPerSqrtSec = clamp((safeVolBps / 10_000) / Math.sqrt(60), 0.000062, 0.00018);
-      const tau = Math.max(8, remSec);
+      const tau = Math.max(4, remSec);
       const rawDrift = safeVelocity * Math.min(2.2, tau * 0.04);
       const boundedDrift = clamp(rawDrift, -btc.medianPrice * 0.015, btc.medianPrice * 0.015);
       const projectedSpot = Math.max(1, btc.medianPrice + boundedDrift);
-      const logMoneyness = Math.log(projectedSpot / Math.max(1, m.priceToBeat));
-      const zScore = logMoneyness / (sigmaPerSqrtSec * Math.sqrt(tau));
-      const fairUp = clamp(normalCdf(zScore), 0.04, 0.96);
+
+      let expectedTerminalPrice = projectedSpot;
+      let effectiveSigma = sigmaPerSqrtSec * Math.sqrt(Math.max(10, tau - 40));
+
+      if (remSec <= 60) {
+        // Inside the final 60 seconds: (60 - remSec) seconds of the settlement TWAP are ALREADY locked in!
+        const twapStartMs = windowEndMs - 60_000;
+        const lockedElapsedSec = clamp(60 - remSec, 0, 60);
+        let lockedTwap = btc.medianPrice;
+        const inWindow = this.twapSamples.filter((s) => s.ts >= twapStartMs && s.ts <= now);
+        if (inWindow.length >= 2) {
+          let weightedSum = 0;
+          let totalWeight = 0;
+          for (let i = 0; i < inWindow.length; i++) {
+            const nextTs = i + 1 < inWindow.length ? inWindow[i + 1].ts : now;
+            const dt = Math.max(1, nextTs - inWindow[i].ts);
+            weightedSum += inWindow[i].price * dt;
+            totalWeight += dt;
+          }
+          if (totalWeight > 0) lockedTwap = weightedSum / totalWeight;
+        }
+        const remWeight = remSec / 60;
+        const lockedWeight = lockedElapsedSec / 60;
+        expectedTerminalPrice = lockedWeight * lockedTwap + remWeight * projectedSpot;
+        // Remaining Brownian-bridge TWAP std dev shrinks with (remSec / 60) * sqrt(remSec / 3)
+        effectiveSigma = Math.max(
+          0.00003,
+          sigmaPerSqrtSec * remWeight * Math.sqrt(Math.max(2, remSec / 3)),
+        );
+      }
+
+      const logMoneyness = Math.log(expectedTerminalPrice / Math.max(1, m.priceToBeat));
+      const zScore = logMoneyness / Math.max(0.00003, effectiveSigma);
+      const fairUp = clamp(normalCdf(zScore), 0.03, 0.97);
       m.modelUpProb = fairUp;
       if (
         !this.btcRolloverSyncInFlight &&
@@ -422,12 +467,78 @@ export class PolymarketScanner {
   /**
    * Fetches the exact BTC candle open price for a Polymarket 5m/15m window bucket
    * from Binance public klines (with Coinbase Exchange candle fallback) so priceToBeat
-   * is always accurate even when the bot starts mid-window.
+   * Fetches the exact opening 60-second BTC/USD TWAP ([bucketSec - 60, bucketSec]) from
+   * Coinbase BTC-USD and Kraken XBTUSD to match Polymarket's official Chainlink
+   * `btc-usd-twap-60s-streams` resolution source (accurate even when starting mid-window).
    */
   private async fetchExactWindowOpenPrice(
     interval: '5m' | '15m',
     bucketSec: number,
   ): Promise<number | null> {
+    const prevMinSec = bucketSec - 60;
+    const usdSamples: number[] = [];
+
+    await Promise.all([
+      // 1) Coinbase Exchange BTC-USD 1-minute candle [bucketSec - 60, bucketSec]
+      (async () => {
+        try {
+          const startIso = new Date(prevMinSec * 1000).toISOString();
+          const endIso = new Date((bucketSec + 60) * 1000).toISOString();
+          const res = await fetch(
+            `https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60&start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}`,
+            { signal: AbortSignal.timeout(3500) },
+          );
+          if (!res.ok) return;
+          const rows = (await res.json()) as Array<number[]>;
+          // Coinbase row: [time, low, high, open, close, volume]
+          const prevRow = rows?.find((r) => r[0] === prevMinSec);
+          if (prevRow && prevRow.length >= 5) {
+            const ohlcAvg = (Number(prevRow[1]) + Number(prevRow[2]) + Number(prevRow[3]) + Number(prevRow[4])) / 4;
+            if (Number.isFinite(ohlcAvg) && ohlcAvg > 1000) {
+              usdSamples.push(ohlcAvg);
+              return;
+            }
+          }
+          const curRow = rows?.find((r) => r[0] === bucketSec) ?? rows?.[rows.length - 1];
+          const open = Number(curRow?.[3]);
+          if (Number.isFinite(open) && open > 1000) usdSamples.push(open);
+        } catch {
+          // non-fatal
+        }
+      })(),
+      // 2) Kraken XBTUSD 1-minute candle [bucketSec - 60, bucketSec]
+      (async () => {
+        try {
+          const res = await fetch(
+            `https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1&since=${prevMinSec - 60}`,
+            { signal: AbortSignal.timeout(3500) },
+          );
+          if (!res.ok) return;
+          const payload = (await res.json()) as {
+            result?: { XXBTZUSD?: Array<Array<string | number>> };
+          };
+          const rows = payload?.result?.XXBTZUSD ?? [];
+          // Kraken row: [time, open, high, low, close, vwap, volume, count]
+          const prevRow = rows.find((r) => Number(r[0]) === prevMinSec);
+          if (prevRow) {
+            const vwap = Number(prevRow[5]);
+            const ohlcAvg =
+              (Number(prevRow[1]) + Number(prevRow[2]) + Number(prevRow[3]) + Number(prevRow[4])) / 4;
+            const est = Number.isFinite(vwap) && vwap > 1000 ? vwap * 0.5 + ohlcAvg * 0.5 : ohlcAvg;
+            if (Number.isFinite(est) && est > 1000) usdSamples.push(est);
+          }
+        } catch {
+          // non-fatal
+        }
+      })(),
+    ]);
+
+    if (usdSamples.length > 0) {
+      const avg = usdSamples.reduce((a, b) => a + b, 0) / usdSamples.length;
+      return Math.round(avg * 100) / 100;
+    }
+
+    // Fallback to Binance kline only if both USD feeds are unreachable
     try {
       const res = await fetch(
         `https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=${interval}&startTime=${bucketSec * 1000}&limit=1`,
@@ -436,24 +547,6 @@ export class PolymarketScanner {
       if (res.ok) {
         const rows = (await res.json()) as Array<Array<string | number>>;
         const open = Number(rows?.[0]?.[1]);
-        if (Number.isFinite(open) && open > 1000) return Math.round(open * 100) / 100;
-      }
-    } catch {
-      // fallback below
-    }
-
-    try {
-      const gran = interval === '5m' ? 300 : 900;
-      const startIso = new Date(bucketSec * 1000).toISOString();
-      const endIso = new Date((bucketSec + gran) * 1000).toISOString();
-      const res = await fetch(
-        `https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=${gran}&start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}`,
-        { signal: AbortSignal.timeout(3500) },
-      );
-      if (res.ok) {
-        const rows = (await res.json()) as Array<number[]>;
-        const match = rows?.find((r) => r[0] === bucketSec) ?? rows?.[rows.length - 1];
-        const open = Number(match?.[3]);
         if (Number.isFinite(open) && open > 1000) return Math.round(open * 100) / 100;
       }
     } catch {

@@ -187,14 +187,14 @@ export class PolyPulseEngine {
         this.router.updateConfig(saved.routerConfig);
       }
       if (saved.microArbConfig) {
-        // Automatically upgrade legacy hair-trigger anti-whipsaw thresholds from older memory snapshots
+        // Automatically align saved MicroArb thresholds to quick-arb anti-whipsaw calibration
         const upgradedMicro = {
           ...saved.microArbConfig,
-          minMicroEdgePct: Math.max(0.022, saved.microArbConfig.minMicroEdgePct ?? 0.024),
-          entryCooldownMs: Math.max(6_000, saved.microArbConfig.entryCooldownMs ?? 8_000),
-          minFlipIntervalMs: Math.max(10_000, saved.microArbConfig.minFlipIntervalMs ?? 12_000),
-          flipImpulseUsd: Math.max(24, saved.microArbConfig.flipImpulseUsd ?? 28),
-          flipProbShiftPct: Math.max(0.09, saved.microArbConfig.flipProbShiftPct ?? 0.1),
+          minMicroEdgePct: Math.max(0.015, Math.min(0.02, saved.microArbConfig.minMicroEdgePct ?? 0.016)),
+          entryCooldownMs: Math.max(4_000, Math.min(8_000, saved.microArbConfig.entryCooldownMs ?? 5_000)),
+          minFlipIntervalMs: Math.max(7_000, Math.min(12_000, saved.microArbConfig.minFlipIntervalMs ?? 8_000)),
+          flipImpulseUsd: Math.max(18, Math.min(26, saved.microArbConfig.flipImpulseUsd ?? 20)),
+          flipProbShiftPct: Math.max(0.065, Math.min(0.1, saved.microArbConfig.flipProbShiftPct ?? 0.075)),
           maxFlipsPerWindow: Math.min(2, saved.microArbConfig.maxFlipsPerWindow ?? 2),
         };
         this.microArb.updateConfig(upgradedMicro);
@@ -216,15 +216,18 @@ export class PolyPulseEngine {
         ]);
         for (const s of saved.strategies) {
           const isLegacyTightSl = (s.tripleBarrier?.stopLossPct ?? 0) < 0.08;
+          const isOverWideTp = (s.tripleBarrier?.takeProfitPct ?? 0) >= 0.19;
           const defStrat = DEFAULT_STRATEGIES.find((d) => d.id === s.id);
           this.updateStrategy(s.id, {
             enabled: isLegacyTightSl && legacyConflictingIds.has(s.id) ? false : s.enabled,
             maxAllocationUsd: Math.min(this.maxOrderUsd, s.maxAllocationUsd),
-            minEdgePct: Math.max(defStrat?.minEdgePct ?? 0.02, s.minEdgePct),
-            cooldownSec: Math.max(15, s.cooldownSec),
+            minEdgePct: defStrat
+              ? Math.max(0.015, Math.min(defStrat.minEdgePct, s.minEdgePct < 0.015 ? defStrat.minEdgePct : s.minEdgePct))
+              : s.minEdgePct,
+            cooldownSec: Math.max(12, Math.min(20, s.cooldownSec)),
             maxSpreadBps: Math.min(360, s.maxSpreadBps),
             kellyMultiplier: s.kellyMultiplier,
-            tripleBarrier: isLegacyTightSl && defStrat ? defStrat.tripleBarrier : s.tripleBarrier,
+            tripleBarrier: (isLegacyTightSl || isOverWideTp) && defStrat ? defStrat.tripleBarrier : s.tripleBarrier,
           });
         }
       }
@@ -1014,16 +1017,20 @@ export class PolyPulseEngine {
             : Math.round(Math.max(exec.trailingStopPrice, nextTrail) * 10000) / 10000;
       }
 
-      // Evaluate TripleBarrier exit conditions (with 8s spread-jitter floor on stop-loss & hold-winners-to-settlement)
+      // Evaluate TripleBarrier exit conditions:
+      // - Quick in-and-out arb profit capture (+11% TP / +6% trailing profit lock) during active window
+      // - Hold near-certain late-window winners (>=84c & >=85% win odds with <=75s left) straight to $1.00 settlement
+      // - 5s spread-jitter floor on normal stop-loss (hard -$5 USD stop + instant flip always runs immediately)
       const isStrongBtcWinner =
         (market.id === 'pm-btc-5m-updown' || market.id === 'pm-btc-15m-updown') &&
-        exec.markPrice >= 0.8 &&
-        (exec.liveWinProb ?? 0) >= 0.78;
+        exec.markPrice >= 0.84 &&
+        (exec.liveWinProb ?? 0) >= 0.85 &&
+        market.secondsRemaining <= 75;
 
       if (pnlPct >= tb.takeProfitPct && !isStrongBtcWinner) {
         toClose.push({
           exec,
-          reason: `Take Profit Barrier (+${(pnlPct * 100).toFixed(2)}%)`,
+          reason: `Quick Arb Take Profit (+${(pnlPct * 100).toFixed(2)}%)`,
           exitPrice: exec.markPrice,
         });
       } else if (
@@ -1033,10 +1040,10 @@ export class PolyPulseEngine {
       ) {
         toClose.push({
           exec,
-          reason: `Trailing Stop Triggered ($${exec.trailingStopPrice.toFixed(3)})`,
+          reason: `Quick Arb Trailing Profit Lock ($${exec.trailingStopPrice.toFixed(3)})`,
           exitPrice: exec.markPrice,
         });
-      } else if (pnlPct <= -tb.stopLossPct && ageSec >= 8) {
+      } else if (pnlPct <= -tb.stopLossPct && ageSec >= 5) {
         toClose.push({
           exec,
           reason: `Stop Loss Barrier (${(pnlPct * 100).toFixed(2)}%)`,
@@ -1794,19 +1801,19 @@ export class PolyPulseEngine {
         return;
       }
 
-      // Guard against extreme-odds lottery/overpriced entries (<22c or >78c), static model-vs-book mismatches (>18c),
+      // Guard against extreme-odds lottery/overpriced entries (<24c or >78c), static model-vs-book mismatches (>18c),
       // double-stacking on the same market, and immediate re-entry churn after a close
-      if (fill.fillPrice < 0.22 || fill.fillPrice > 0.78) {
+      if (fill.fillPrice < 0.24 || fill.fillPrice > 0.78) {
         return;
       }
-      if (isBtcUpDown && (fill.modelProb < 0.52 || fill.modelProb - fill.fillPrice > 0.18)) {
+      if (isBtcUpDown && (fill.modelProb < 0.55 || fill.modelProb - fill.fillPrice > 0.18)) {
         return;
       }
       const openOnMarket = this.activeExecutors.filter((e) => e.marketId === market.id).length;
       if (openOnMarket >= 1) {
         return;
       }
-      if (!isFlipOrder && now - (this.lastMarketCloseAt.get(market.id) ?? 0) < 15_000) {
+      if (!isFlipOrder && now - (this.lastMarketCloseAt.get(market.id) ?? 0) < 10_000) {
         return;
       }
 
@@ -2351,11 +2358,11 @@ export class PolyPulseEngine {
           netEdgePct: freshNetEdge,
           modelProb: freshOppFair,
           tripleBarrier: {
-            takeProfitPct: 0.2,
-            stopLossPct: 0.16,
-            trailingActivationPct: 0.11,
-            trailingDeltaPct: 0.05,
-            timeLimitSec: Math.max(45, freshMarket.secondsRemaining - 6),
+            takeProfitPct: 0.11,
+            stopLossPct: 0.12,
+            trailingActivationPct: 0.06,
+            trailingDeltaPct: 0.025,
+            timeLimitSec: Math.min(95, Math.max(45, freshMarket.secondsRemaining - 6)),
           },
           summary: action.detail,
         };
@@ -2447,11 +2454,11 @@ export class PolyPulseEngine {
       netEdgePct: action.netEdgePct,
       modelProb: action.fairProb,
       tripleBarrier: {
-        takeProfitPct: 0.2,
-        stopLossPct: 0.16,
-        trailingActivationPct: 0.11,
-        trailingDeltaPct: 0.05,
-        timeLimitSec: Math.max(45, targetMarket.secondsRemaining - 6),
+        takeProfitPct: 0.11,
+        stopLossPct: 0.12,
+        trailingActivationPct: 0.06,
+        trailingDeltaPct: 0.025,
+        timeLimitSec: Math.min(95, Math.max(45, targetMarket.secondsRemaining - 6)),
       },
       summary: action.detail,
     };

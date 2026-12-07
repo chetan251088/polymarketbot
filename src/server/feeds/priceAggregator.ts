@@ -137,6 +137,8 @@ export class PriceAggregator {
   private running = false;
   private hasReceivedLiveTick = false;
   private startedAt = 0;
+  private usdtUsdBasis = 0;
+  private usdtUsdBasisReady = false;
   private onTickCallbacks: Array<(state: AggregatedBtcState) => void> = [];
 
   private state: AggregatedBtcState = {
@@ -597,7 +599,37 @@ export class PriceAggregator {
     src.tickCountWindow += 1;
     src.lastUpdateTs = nowMs;
 
-    // Collect fresh prices across all sources (< 15s old)
+    // Compute smooth USDT -> USD basis so Binance/Bybit/OKX (USDT) align cleanly with
+    // Coinbase/Kraken (USD) and Chainlink BTC/USD without $20-$35 stablecoin basis jumps.
+    const usdPrices: number[] = [];
+    const usdtPrices: number[] = [];
+    for (const s of Object.values(this.sources)) {
+      if (
+        s.lastPrice !== null &&
+        Number.isFinite(s.lastPrice) &&
+        s.lastPrice > 0 &&
+        nowMs - s.lastUpdateTs < 15_000
+      ) {
+        if (s.id === 'coinbase' || s.id === 'kraken') {
+          usdPrices.push(s.lastPrice);
+        } else {
+          usdtPrices.push(s.lastPrice);
+        }
+      }
+    }
+    if (usdPrices.length > 0 && usdtPrices.length > 0) {
+      const avgUsd = usdPrices.reduce((a, b) => a + b, 0) / usdPrices.length;
+      const avgUsdt = usdtPrices.reduce((a, b) => a + b, 0) / usdtPrices.length;
+      const rawBasis = avgUsdt - avgUsd;
+      if (Math.abs(rawBasis) < avgUsd * 0.01) {
+        this.usdtUsdBasis = this.usdtUsdBasisReady
+          ? this.usdtUsdBasis * 0.96 + rawBasis * 0.04
+          : rawBasis;
+        this.usdtUsdBasisReady = true;
+      }
+    }
+
+    // Collect fresh USD-normalized prices across all sources (< 15s old)
     const activePrices: number[] = [];
     for (const s of Object.values(this.sources)) {
       if (
@@ -606,13 +638,21 @@ export class PriceAggregator {
         s.lastPrice > 0 &&
         nowMs - s.lastUpdateTs < 15_000
       ) {
-        activePrices.push(s.lastPrice);
+        const isUsdt = s.id === 'binance' || s.id === 'bybit' || s.id === 'okx';
+        const normalized = isUsdt && this.usdtUsdBasisReady
+          ? s.lastPrice - this.usdtUsdBasis
+          : s.lastPrice;
+        activePrices.push(normalized);
       }
     }
     activePrices.sort((a, b) => a - b);
+    const fallbackNormalized =
+      (sourceId === 'binance' || sourceId === 'bybit' || sourceId === 'okx') && this.usdtUsdBasisReady
+        ? price - this.usdtUsdBasis
+        : price;
     const median =
       activePrices.length === 0
-        ? price
+        ? fallbackNormalized
         : activePrices.length % 2 === 1
           ? activePrices[(activePrices.length - 1) >> 1]
           : (activePrices[activePrices.length / 2 - 1] + activePrices[activePrices.length / 2]) / 2;
