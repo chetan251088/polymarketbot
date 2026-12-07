@@ -119,61 +119,58 @@ const safeStr = (maxLen: number) =>
     .min(1)
     .transform((s) => s.trim().slice(0, maxLen));
 
-const clampedNum = (min: number, max: number) =>
-  z
-    .number()
-    .finite()
-    .transform((n) => Math.max(min, Math.min(max, n)));
+const clampedNum = (min: number, max: number) =>    z        .number()        .finite()
+        .transform((n) => Math.max(min, Math.min(max, n)));
 
 const aiResponseSchema = z.object({
   headline: safeStr(240),
   rootCauseAnalysis: safeStr(2400),
-  mistakePatterns: z.array(safeStr(360)).max(8).default([]),
+  mistakePatterns: z.array(safeStr(360)).max(12).default([]),
   guardrails: z
-    .array(
-      z.object({
-        name: safeStr(100),
-        description: safeStr(320),
-        strategyScope: z.union([strategyIdEnum, z.literal('*')]).catch('*'),
-        metric: metricEnum,
-        op: z.enum(['>', '<']),
-        threshold: z.number().finite(),
-      }),
-    )
-    .max(8)
-    .default([]),
-  reworks: z
-    .array(
-      z.object({
-        strategyId: strategyIdEnum,
-        rationale: safeStr(500),
-        patch: z.object({
-          minEdgePct: clampedNum(0.004, 0.15).optional(),
-          cooldownSec: clampedNum(4, 180).optional(),
-          maxSpreadBps: clampedNum(40, 900).optional(),
-          kellyMultiplier: clampedNum(0.08, 0.55).optional(),
-          maxAllocationUsd: clampedNum(50, 1500).optional(),
-          tripleBarrier: z
-            .object({
-              takeProfitPct: clampedNum(0.01, 0.25).optional(),
-              stopLossPct: clampedNum(0.008, 0.18).optional(),
-              trailingActivationPct: clampedNum(0.006, 0.15).optional(),
-              trailingDeltaPct: clampedNum(0.004, 0.08).optional(),
-              timeLimitSec: clampedNum(20, 480).optional(),
-            })
-            .optional(),
+      .array(
+        z.object({
+          name: safeStr(100),
+          description: safeStr(320),
+          strategyScope: z.union([strategyIdEnum, z.literal('*')]).catch('*'),
+          metric: metricEnum,
+          op: z.enum(['>', '<']),
+          threshold: z.number().finite(),
+        })
+      )
+      .max(12)
+      .default([]),
+    reworks: z
+      .array(
+        z.object({
+          strategyId: strategyIdEnum,
+          rationale: safeStr(500),
+          patch: z.object({
+            minEdgePct: clampedNum(0.004, 0.15).optional(),
+            cooldownSec: clampedNum(4, 180).optional(),
+            maxSpreadBps: clampedNum(40, 900).optional(),
+            kellyMultiplier: clampedNum(0.08, 0.55).optional(),
+            maxAllocationUsd: clampedNum(50, 1500).optional(),
+            tripleBarrier: z
+              .object({
+                takeProfitPct: clampedNum(0.01, 0.25).optional(),
+                stopLossPct: clampedNum(0.008, 0.18).optional(),
+                trailingActivationPct: clampedNum(0.006, 0.15).optional(),
+                trailingDeltaPct: clampedNum(0.004, 0.08).optional(),
+                timeLimitSec: clampedNum(20, 480).optional(),
+              })
+              .optional(),
+          }),
         }),
-      }),
-    )
-    .max(8)
-    .default([]),
-  newStrategies: z
-    .array(
-      z.object({
-        name: safeStr(100),
-        thesis: safeStr(450),
-        sideLogic: z.enum(['BUY_YES', 'BUY_NO', 'FOLLOW_APEX']).catch('FOLLOW_APEX'),
-        rules: z
+      )
+      .max(12)
+      .default([]),
+    newStrategies: z
+      .array(
+        z.object({
+          name: safeStr(100),
+          thesis: safeStr(450),
+          sideLogic: z.enum(['BUY_YES', 'BUY_NO', 'FOLLOW_APEX']).catch('FOLLOW_APEX'),
+          rules: z
           .array(
             z.object({
               metric: metricEnum,
